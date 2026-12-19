@@ -1,0 +1,52 @@
+-- Run via npm run db:setup. The caller selects the schema and owns the transaction.
+CREATE TABLE IF NOT EXISTS users (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email varchar(254) NOT NULL UNIQUE CHECK (email <> '' AND email = lower(btrim(email))),
+    password_hash text NOT NULL CHECK (btrim(password_hash) <> ''),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The existing API and expense rows use the category name as the key.
+CREATE TABLE IF NOT EXISTS categories (
+    name varchar(50) PRIMARY KEY CHECK (btrim(name) <> '')
+);
+
+CREATE TABLE IF NOT EXISTS expenses (
+    id serial PRIMARY KEY,
+    description varchar(255) NOT NULL,
+    amount numeric(10, 2) NOT NULL,
+    category varchar(50) NOT NULL,
+    date date NOT NULL
+);
+
+INSERT INTO categories (name)
+VALUES ('Food'), ('Travel'), ('Shopping'), ('Bills'), ('Other')
+ON CONFLICT (name) DO NOTHING;
+
+-- Preserve any legacy labels before enforcing the relationship.
+INSERT INTO categories (name)
+SELECT DISTINCT category FROM expenses
+ON CONFLICT (name) DO NOTHING;
+
+-- Leave pre-authentication rows unassigned until an owner is known.
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS user_id integer REFERENCES users(id);
+CREATE INDEX IF NOT EXISTS expenses_user_date_idx ON expenses (user_id, date DESC);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'expenses'::regclass
+                   AND conname = 'expenses_category_fk') THEN
+        ALTER TABLE expenses ADD CONSTRAINT expenses_category_fk
+            FOREIGN KEY (category) REFERENCES categories(name);
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'expenses'::regclass
+                   AND conname = 'expenses_amount_positive') THEN
+        ALTER TABLE expenses ADD CONSTRAINT expenses_amount_positive
+            CHECK (amount > 0 AND amount <> 'NaN'::numeric);
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'expenses'::regclass
+                   AND conname = 'expenses_description_not_blank') THEN
+        ALTER TABLE expenses ADD CONSTRAINT expenses_description_not_blank
+            CHECK (btrim(description) <> '');
+    END IF;
+END $$;

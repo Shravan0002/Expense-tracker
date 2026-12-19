@@ -2,9 +2,11 @@
   "name": "expense-tracker",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node server.js",
+    "db:setup": "npm --prefix backend run db:setup",
+    "test": "npm --prefix backend test"
   },
   "keywords": [],
   "author": "",
