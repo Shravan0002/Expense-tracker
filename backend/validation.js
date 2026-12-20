@@ -2,10 +2,46 @@ const indiaDate = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit"
 });
 
+function isValidId(id) {
+    return typeof id === "string" && /^[1-9]\d{0,9}$/.test(id) && Number(id) <= 2147483647;
+}
+
 function validateId(req, res, next, id) {
-    if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) > 2147483647) {
+    if (!isValidId(id)) {
         return res.status(400).json({ error: "Expense ID must be a positive integer within range." });
     }
+    next();
+}
+
+// Common ASCII mailbox syntax. Normalize case, not provider-specific dots or plus tags.
+function normalizeEmail(value) {
+    if (typeof value !== "string") return null;
+    const email = value.trim().toLowerCase();
+    const [local, domain, extra] = email.split("@");
+    if (email.length > 254 || !local || local.length > 64 || !domain || extra !== undefined ||
+        local.startsWith(".") || local.endsWith(".") || local.includes("..") ||
+        !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return null;
+
+    const labels = domain.split(".");
+    if (labels.length < 2 || labels.some(label => !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+        return null;
+    }
+    return email;
+}
+
+function validateCredentials(req, res, next) {
+    if (!req.is("application/json")) {
+        return res.status(415).json({ error: "Send credentials as application/json." });
+    }
+    const email = normalizeEmail(req.body?.email);
+    const password = req.body?.password;
+    if (!email) return res.status(400).json({ error: "Enter a valid email address." });
+    // Count Unicode code points for the minimum, but bytes for bcrypt's truncation limit.
+    if (typeof password !== "string" || !password.isWellFormed() ||
+        Buffer.byteLength(password, "utf8") > 72 || [...password].length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters and at most 72 UTF-8 bytes." });
+    }
+    req.credentials = { email, password };
     next();
 }
 
@@ -43,4 +79,4 @@ function validateExpense(req, res, next) {
     next();
 }
 
-module.exports = { validateId, validateExpense };
+module.exports = { isValidId, validateId, validateExpense, validateCredentials };

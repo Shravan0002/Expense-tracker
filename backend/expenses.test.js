@@ -1,27 +1,56 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { randomUUID } = require("node:crypto");
+const { randomBytes, randomUUID } = require("node:crypto");
+const { gzipSync } = require("node:zlib");
 const fs = require("node:fs");
 const path = require("node:path");
+const bcrypt = require("bcrypt");
+const jwt = require("jsonwebtoken");
 const createApp = require("./app");
 const pool = require("./db");
 
+const env = { JWT_SECRET: randomBytes(32).toString("hex") };
 const expense = { description: "Lunch", amount: 12.5, category: "Food", date: "2024-02-29" };
+const alice = { email: "alice@example.test", password: randomBytes(16).toString("hex") };
+const bob = { email: "bob@example.test", password: "😀".repeat(18) }; // Exactly 72 bytes.
 
-async function startApi(t, db) {
-    const server = createApp(db).listen(0, "127.0.0.1");
+async function startApi(t, db, settings = env) {
+    const server = createApp(db, settings).listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(() => new Promise((resolve) => server.close(resolve)));
-    const base = `http://127.0.0.1:${server.address().port}/api/expenses`;
-    return async function request(method, suffix = "", body, type = "application/json") {
-        const response = await fetch(base + suffix, {
-            method,
-            headers: { "Content-Type": type },
-            body: typeof body === "string" ? body : JSON.stringify(body)
+    const base = `http://127.0.0.1:${server.address().port}/api`;
+    async function send(method, route, body, authorization, type = "application/json", encoding) {
+        const headers = { "Content-Type": type };
+        if (authorization !== undefined) headers.Authorization = authorization;
+        if (encoding) headers["Content-Encoding"] = encoding;
+        const response = await fetch(base + route, {
+            method, headers,
+            body: typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body)
         });
         return { status: response.status, headers: response.headers, data: await response.json() };
+    }
+    return {
+        send,
+        auth: (action, body) => send("POST", "/auth/" + action, body),
+        expensesFor: token => (method, suffix = "", body, type) =>
+            send(method, "/expenses" + suffix, body, "Bearer " + token, type)
     };
+}
+
+function checkSession(response, status, email) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(Object.keys(response.data).sort(), ["token", "user"]);
+    const { user, token } = response.data;
+    assert.deepEqual(Object.keys(user).sort(), ["email", "id"]);
+    assert.equal(user.email, email);
+    assert.ok(Number.isInteger(user.id));
+    const claims = jwt.verify(token, env.JWT_SECRET, { algorithms: ["HS256"] });
+    assert.equal(claims.sub, String(user.id));
+    assert.equal(claims.exp - claims.iat, 3600);
+    assert.deepEqual(Object.keys(claims).sort(), ["exp", "iat", "sub"]);
+    return response.data;
 }
 
 test("expense API with PostgreSQL", async (t) => {
@@ -36,7 +65,116 @@ test("expense API with PostgreSQL", async (t) => {
         assert.equal((await client.query("SELECT current_schema() AS name")).rows[0].name, schema);
         const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
         await client.query(sql);
-        const request = await startApi(t, client);
+        const api = await startApi(t, client);
+        // An unassigned row must stay invisible even to the very first signup.
+        const legacy = (await client.query(
+            "INSERT INTO expenses (description, amount, category, date) VALUES ($1, $2, $3, $4) RETURNING *",
+            ["Legacy", 1, "Food", "2024-01-01"]
+        )).rows[0];
+        let first, second;
+
+        await t.test("register normalizes email, stores a cost-12 hash and issues a one-hour token", async () => {
+            const response = await api.auth("register", { ...alice, email: "  Alice@EXAMPLE.test " });
+            first = checkSession(response, 201, alice.email);
+            const result = await client.query("SELECT password_hash FROM users WHERE id = $1", [first.user.id]);
+            const hash = result.rows[0].password_hash;
+            assert.ok(hash !== alice.password);
+            assert.equal(bcrypt.getRounds(hash), 12);
+            assert.ok(await bcrypt.compare(alice.password, hash));
+        });
+
+        await t.test("concurrent equivalent signups create one account; 72 UTF-8 bytes are accepted", async () => {
+            const responses = await Promise.all([
+                api.auth("register", bob),
+                api.auth("register", { ...bob, email: " BOB@example.test " })
+            ]);
+            assert.deepEqual(responses.map(r => r.status).sort(), [201, 409]);
+            second = checkSession(responses.find(r => r.status === 201), 201, bob.email);
+            assert.deepEqual(responses.find(r => r.status === 409).data, { error: "Email already registered." });
+            assert.equal((await client.query("SELECT id FROM users WHERE email = $1", [bob.email])).rowCount, 1);
+        });
+
+        await t.test("login normalizes email and gives identical errors for unknown users and wrong passwords", async () => {
+            const login = await api.auth("login", { ...alice, email: " ALICE@Example.TEST " });
+            const session = checkSession(login, 200, alice.email);
+            assert.equal(session.user.id, first.user.id);
+            first = session;
+            for (const body of [{ ...alice, password: randomUUID() }, { ...alice, email: "missing@example.test" }]) {
+                const result = await api.auth("login", body);
+                assert.equal(result.status, 401);
+                assert.deepEqual(result.data, { error: "Invalid email or password." });
+            }
+        });
+
+        await t.test("a configured lifetime is honored and a 72-byte password can log in", async t => {
+            const shortSession = await startApi(t, client, { ...env, JWT_EXPIRES_IN: "5m" });
+            const result = await shortSession.auth("login", bob);
+            assert.equal(result.status, 200);
+            const claims = jwt.verify(result.data.token, env.JWT_SECRET, { algorithms: ["HS256"] });
+            assert.equal(claims.exp - claims.iat, 300);
+        });
+
+        await t.test("both auth routes reject invalid email, password and content type", async t => {
+            for (const action of ["register", "login"]) {
+                const validationApi = await startApi(t, client);
+                for (const changes of [
+                    { email: null }, { email: "a@@b.test" }, { email: "no-at" }, { email: "a@-b.test" },
+                    { email: "a..b@example.test" }, { email: "a".repeat(65) + "@example.test" },
+                    { email: "a@" + "a.".repeat(126) + "test" }, { password: null },
+                    { password: "1234567" }, { password: "😀".repeat(7) },
+                    { password: "a".repeat(73) }, { password: bob.password + "a" }
+                ]) {
+                    const result = await validationApi.auth(action, { ...alice, ...changes });
+                    assert.equal(result.status, 400);
+                    assert.ok(result.data.error);
+                }
+                assert.equal((await validationApi.send("POST", "/auth/" + action, "hello", undefined, "text/plain")).status, 415);
+            }
+        });
+
+        const request = api.expensesFor(first.token);
+        const other = api.expensesFor(second.token);
+
+        await t.test("reject compressed JSON on auth and expense routes without inflating it", async () => {
+            for (const route of ["/auth/login", "/auth/register", "/expenses"]) {
+                const result = await api.send("POST", route, gzipSync("{}"), "Bearer " + first.token,
+                    "application/json", "gzip");
+                assert.equal(result.status, 415);
+                assert.deepEqual(result.data, { error: "Unsupported request encoding." });
+            }
+        });
+
+        await t.test("every CRUD route requires Bearer authentication before body or ID validation", async () => {
+            for (const [method, path] of [
+                ["GET", ""], ["GET", "/1"], ["POST", ""], ["PUT", "/1"], ["DELETE", "/1"]
+            ]) {
+                const result = await api.send(method, "/expenses" + path, method === "POST" ? "{" : undefined);
+                assert.equal(result.status, 401);
+                assert.ok(result.data.error);
+                assert.equal(result.headers.get("www-authenticate"), "Bearer");
+            }
+            assert.equal((await api.send("GET", "/expenses/bad")).status, 401);
+        });
+
+        await t.test("reject malformed, expired, tampered, wrong-algorithm and invalid-identity tokens", async () => {
+            const sub = String(first.user.id);
+            const sign = (claims, options) => jwt.sign(claims, env.JWT_SECRET, options);
+            const [header, payload, signature] = first.token.split(".");
+            const altered = (signature[0] === "a" ? "b" : "a") + signature.slice(1);
+            for (const authorization of [
+                "Basic " + first.token, "Bearer", "Bearer malformed", "Bearer " + first.token + " extra",
+                "Bearer " + [header, payload, altered].join("."),
+                "Bearer " + sign({ sub }, { expiresIn: -1 }),
+                "Bearer " + sign({ sub }),
+                "Bearer " + sign({ sub }, { algorithm: "HS384", expiresIn: 60 }),
+                ...[undefined, 1, "0", "1.5", "2147483648", "999999"].map(id =>
+                    "Bearer " + sign({ sub: id }, { expiresIn: 60 }))
+            ]) {
+                const result = await api.send("GET", "/expenses", undefined, authorization);
+                assert.equal(result.status, 401);
+                assert.ok(result.data.error);
+            }
+        });
 
         await t.test("fresh schema has five categories and an empty list", async () => {
             assert.equal((await client.query("SELECT name FROM categories")).rowCount, 5);
@@ -54,7 +192,8 @@ test("expense API with PostgreSQL", async (t) => {
             assert.equal(created.headers.get("location"), "/api/expenses" + url);
             assert.deepEqual(created.data, { ...expense, id, description: "Sam's lunch", amount: "12.50" });
             await client.query(sql);
-            assert.equal((await client.query("SELECT user_id FROM expenses")).rows[0].user_id, null);
+            const saved = await client.query("SELECT user_id FROM expenses WHERE id = $1", [id]);
+            assert.equal(saved.rows[0].user_id, first.user.id);
             assert.deepEqual((await request("GET")).data, [created.data]);
             const found = await request("GET", url);
             assert.equal(found.status, 200);
@@ -68,6 +207,7 @@ test("expense API with PostgreSQL", async (t) => {
 
             const removed = await request("DELETE", url);
             assert.equal(removed.status, 200);
+            assert.deepEqual(removed.data, { message: "Expense deleted successfully" });
             assert.deepEqual((await request("GET")).data, []);
             for (const method of ["GET", "PUT", "DELETE"]) {
                 const result = await request(method, url, method === "PUT" ? expense : undefined);
@@ -88,7 +228,7 @@ test("expense API with PostgreSQL", async (t) => {
                 { date: "9999-01-01" }, { category: "" }, { category: ["Food"] }
             ]) {
                 const result = await request("POST", "", { ...expense, ...changes });
-                assert.equal(result.status, 400, JSON.stringify(changes));
+                assert.equal(result.status, 400);
                 assert.ok(result.data.error);
             }
             assert.equal((await request("PUT", "/1", { amount: 1 })).status, 400);
@@ -125,6 +265,41 @@ test("expense API with PostgreSQL", async (t) => {
             assert.equal(response.status, 400);
             assert.equal(response.data.error, "Unknown category.");
         });
+
+        await t.test("both users can access only their own rows; forged owners and unowned records stay isolated", async () => {
+            const accounts = [
+                { call: request, id: first.user.id, forged: second.user.id },
+                { call: other, id: second.user.id, forged: first.user.id }
+            ];
+            for (const account of accounts) {
+                const forged = { user_id: account.forged, userId: account.forged, id: legacy.id };
+                const created = await account.call("POST", "", { ...expense, ...forged });
+                assert.equal(created.status, 201);
+                account.path = "/" + created.data.id;
+                const changed = await account.call("PUT", account.path, { ...expense, description: "Updated", ...forged });
+                assert.equal(changed.status, 200);
+                account.row = changed.data;
+                const saved = await client.query("SELECT user_id FROM expenses WHERE id = $1", [created.data.id]);
+                assert.equal(saved.rows[0].user_id, account.id);
+            }
+            for (const account of accounts) {
+                const peer = accounts.find(item => item !== account);
+                for (const path of [peer.path, "/" + legacy.id]) {
+                    for (const method of ["GET", "PUT", "DELETE"]) {
+                        const body = method === "PUT" ? { ...expense, user_id: peer.id } : undefined;
+                        const result = await account.call(method, path + "?user_id=" + peer.id, body);
+                        assert.equal(result.status, 404);
+                        assert.deepEqual(result.data, { error: "Expense not found" });
+                    }
+                }
+            }
+            for (const account of accounts) {
+                assert.deepEqual((await account.call("GET", "?user_id=" + account.forged)).data, [account.row]);
+                assert.deepEqual((await account.call("GET", account.path)).data, account.row);
+            }
+            const unchanged = await client.query("SELECT * FROM expenses WHERE id = $1", [legacy.id]);
+            assert.deepEqual(unchanged.rows, [legacy]);
+        });
     } finally {
         try {
             await client.query("ROLLBACK");
@@ -134,9 +309,41 @@ test("expense API with PostgreSQL", async (t) => {
     }
 });
 
+test("auth endpoints share a per-IP limit and return JSON with a retry delay", async t => {
+    const api = await startApi(t, { async query() { throw new Error("Unexpected query"); } });
+    for (let i = 0; i < 15; i++) {
+        assert.equal((await api.auth(i % 2 ? "register" : "login", {})).status, 400);
+    }
+    for (const action of ["register", "login"]) {
+        const result = await api.auth(action, {});
+        assert.equal(result.status, 429);
+        assert.ok(result.data.error);
+        assert.ok(Number(result.headers.get("retry-after")) > 0);
+    }
+});
+
+test("fail closed on missing or weak keys and invalid token lifetimes", () => {
+    for (const JWT_SECRET of [undefined, "", "short", " ".repeat(64), "x".repeat(64),
+        randomBytes(16).toString("hex"), "0123456789abcdef".repeat(4)]) {
+        assert.throws(() => createApp({}, { JWT_SECRET }), /JWT_SECRET/);
+    }
+    for (const JWT_EXPIRES_IN of ["", "0s", "-1h", "forever", "1.5"]) {
+        assert.throws(() => createApp({}, { ...env, JWT_EXPIRES_IN }), /JWT_EXPIRES_IN/);
+    }
+});
+
 test("unexpected database errors never expose internal details", async (t) => {
-    const request = await startApi(t, { async query() { throw new Error("private detail"); } });
-    const response = await request("GET");
-    assert.equal(response.status, 500);
-    assert.deepEqual(response.data, { error: "Internal server error" });
+    const api = await startApi(t, {
+        async query(sql) {
+            if (sql.includes("FROM users WHERE id")) return { rowCount: 1 };
+            throw new Error("private detail");
+        }
+    });
+    const token = jwt.sign({ sub: "1" }, env.JWT_SECRET, { expiresIn: 60 });
+    const result = await api.expensesFor(token)("GET");
+    assert.equal(result.status, 500);
+    assert.deepEqual(result.data, { error: "Internal server error" });
+    const login = await api.auth("login", alice);
+    assert.equal(login.status, 500);
+    assert.deepEqual(login.data, result.data);
 });

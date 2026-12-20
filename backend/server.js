@@ -7,9 +7,11 @@ async function start() {
         throw new Error("Invalid port");
     }
 
-    // Check connectivity and the Day 1 schema before accepting traffic.
-    await pool.query("SELECT id, user_id, description, amount, category, date FROM expenses LIMIT 0");
-    createApp(pool).listen(port, "127.0.0.1", (error) => {
+    const app = createApp(pool);
+    // Validate the required columns without loading any application data.
+    await pool.query("SELECT id, email, password_hash FROM users LIMIT 0");
+    await pool.query("SELECT id, user_id, description, amount, category, date FROM expenses WHERE false");
+    app.listen(port, "127.0.0.1", (error) => {
         if (error) {
             console.error("Cannot start HTTP server:", error.code);
             process.exitCode = 1;
@@ -20,7 +22,7 @@ async function start() {
 }
 
 start().catch((error) => {
-    console.error("Startup failed. Check PORT, database configuration and npm run db:setup.", error.code || "");
+    console.error("Startup failed. Check JWT_SECRET, JWT_EXPIRES_IN, PORT, database configuration and npm run db:setup.", error.code || "");
     process.exitCode = 1;
     return pool.end();
 });
