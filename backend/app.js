@@ -1,6 +1,5 @@
 const path = require("node:path");
 const express = require("express");
-const cors = require("cors");
 const createAuth = require("./auth");
 const { validateId, validateExpense } = require("./validation");
 
@@ -18,8 +17,7 @@ function createApp(db, env = process.env) {
     }
     app.get("/", (req, res) => res.sendFile(path.join(__dirname, "..", "index.html")));
 
-    // Local dev servers and the existing file:// client (Origin: null).
-    app.use("/api", cors({ origin: [/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/, "null"] }));
+    // The React client uses same-origin /api through Vite. No cross-origin grants.
     // The client sends plain JSON. Do not decompress untrusted request bodies.
     const json = express.json({ limit: "16kb", inflate: false });
     app.use("/api/auth", auth.limit, json, auth.router);

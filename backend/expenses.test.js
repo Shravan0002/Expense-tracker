@@ -31,6 +31,7 @@ async function startApi(t, db, settings = env) {
         return { status: response.status, headers: response.headers, data: await response.json() };
     }
     return {
+        base,
         send,
         auth: (action, body) => send("POST", "/auth/" + action, body),
         expensesFor: token => (method, suffix = "", body, type) =>
@@ -306,6 +307,20 @@ test("expense API with PostgreSQL", async (t) => {
         } finally {
             client.release();
         }
+    }
+});
+
+test("the API grants no cross-origin access to file or other local clients", async t => {
+    const { base } = await startApi(t, {});
+    for (const origin of ["null", "http://localhost:5173", "http://127.0.0.1:8080"]) {
+        const response = await fetch(base + "/expenses", { headers: { Origin: origin } });
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.has("access-control-allow-origin"), false);
+        const preflight = await fetch(base + "/auth/login", {
+            method: "OPTIONS",
+            headers: { Origin: origin, "Access-Control-Request-Method": "POST" }
+        });
+        assert.equal(preflight.headers.has("access-control-allow-origin"), false);
     }
 });
 
