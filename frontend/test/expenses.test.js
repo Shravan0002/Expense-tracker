@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { credentialError } from '../src/utils/credentials.js';
 import {
-  defaultFilters, expenseError, formatDate, limitPaise, money, paise, todayInIndia, totalPaise, visibleExpenses,
+  defaultFilters, expenseError, formatDate, money, paise, todayInIndia, totalPaise, visibleExpenses,
 } from '../src/utils/expenses.js';
 
 const lunch = { id: 1, description: 'Lunch', amount: '10.20', date: '2024-02-29', category: 'Food' };
@@ -29,22 +29,21 @@ test('India midnight and leap dates do not depend on the browser timezone', () =
   assert.equal(todayInIndia(new Date('2024-02-28T18:29:59Z')), '2024-02-28');
   assert.equal(todayInIndia(new Date('2024-02-28T18:30:00Z')), '2024-02-29');
   assert.match(formatDate(lunch.date), /29 Feb 2024/);
-  assert.equal(expenseError(lunch, limitPaise), '');
+  assert.equal(expenseError(lunch), '');
   for (const date of ['2024-02-30', '2023-02-29', '9999-12-31', '0000-01-01', '']) {
-    assert.ok(expenseError({ ...lunch, date }, limitPaise));
+    assert.ok(expenseError({ ...lunch, date }));
   }
 });
 
-test('expense validation rejects malformed input before budget arithmetic', () => {
+test('expense validation rejects malformed input, never rejects spending over a budget', () => {
   for (const amount of ['0', '-1', '1.123', '1e2', '100000000', '1.', '', '.1']) {
-    assert.ok(expenseError({ ...lunch, amount }, Infinity));
+    assert.ok(expenseError({ ...lunch, amount }));
   }
   for (const changes of [{ description: ' ' }, { description: 'a'.repeat(81) }, { category: 'Unknown' }]) {
-    assert.ok(expenseError({ ...lunch, ...changes }, limitPaise));
+    assert.ok(expenseError({ ...lunch, ...changes }));
   }
-  assert.equal(expenseError({ ...lunch, amount: '99999999.99' }, Infinity), '');
-  assert.ok(expenseError(lunch, 0));
-  assert.equal(expenseError(lunch, paise(lunch.amount)), '');
+  assert.equal(expenseError({ ...lunch, amount: '99999999.99' }), '');
+  assert.equal(expenseError({ ...lunch, amount: '25000.01' }), '');
 });
 
 test('sum decimal strings exactly and format INR', () => {

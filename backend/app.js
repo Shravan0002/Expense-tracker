@@ -1,7 +1,8 @@
 const path = require("node:path");
 const express = require("express");
 const createAuth = require("./auth");
-const { validateId, validateExpense } = require("./validation");
+const { validateId, validateExpense, validMonth } = require("./validation");
+const monthlyRoutes = require("./monthly");
 
 // Return a calendar date rather than converting local midnight to a UTC timestamp.
 const fields = "id, description, amount, category, to_char(date, 'YYYY-MM-DD') AS date";
@@ -21,14 +22,21 @@ function createApp(db, env = process.env) {
     // The client sends plain JSON. Do not decompress untrusted request bodies.
     const json = express.json({ limit: "16kb", inflate: false });
     app.use("/api/auth", auth.limit, json, auth.router);
-    // Authenticate before parsing expense bodies or validating IDs.
-    app.use("/api/expenses", auth.authenticate, json);
+    // Authenticate before parsing bodies, months or IDs.
+    app.use(["/api/expenses", "/api/budgets", "/api/reports"], auth.authenticate, json);
+    app.use("/api", monthlyRoutes(db));
     app.param("id", validateId);
 
     app.get("/api/expenses", async (req, res) => {
+        const { month } = req.query;
+        if (month !== undefined && !validMonth(month)) {
+            return res.status(400).json({ error: "Use a valid YYYY-MM month." });
+        }
         const result = await db.query(
-            `SELECT ${fields} FROM expenses WHERE user_id = $1 ORDER BY date DESC, id DESC`,
-            [req.userId]
+            `SELECT ${fields} FROM expenses WHERE user_id = $1
+             AND ($2::date IS NULL OR (date >= $2::date AND date < $2::date + interval '1 month'))
+             ORDER BY date DESC, id DESC`,
+            [req.userId, month ? month + "-01" : null]
         );
         res.json(result.rows);
     });

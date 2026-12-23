@@ -66,7 +66,16 @@ test("expense API with PostgreSQL", async (t) => {
         assert.equal((await client.query("SELECT current_schema() AS name")).rows[0].name, schema);
         const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
         await client.query(sql);
-        const api = await startApi(t, client);
+        // HTTP requests can overlap, but pg requires serial queries on the one
+        // connection holding this uncommitted schema. Production uses a pool.
+        let tail = Promise.resolve();
+        const api = await startApi(t, {
+            query(...args) {
+                const result = tail.then(() => client.query(...args));
+                tail = result.catch(() => {});
+                return result;
+            }
+        });
         // An unassigned row must stay invisible even to the very first signup.
         const legacy = (await client.query(
             "INSERT INTO expenses (description, amount, category, date) VALUES ($1, $2, $3, $4) RETURNING *",
@@ -265,6 +274,132 @@ test("expense API with PostgreSQL", async (t) => {
             await client.query("ROLLBACK TO SAVEPOINT bad_category");
             assert.equal(response.status, 400);
             assert.equal(response.data.error, "Unknown category.");
+        });
+
+        const monthly = (method, path, body, token = first.token, type) =>
+            api.send(method, path, body, "Bearer " + token, type);
+        const budget = "/budgets/2024-02";
+
+        await t.test("monthly reads and writes authenticate first and validate calendar months", async () => {
+            for (const path of [budget, "/reports/2024-02", "/expenses?month=2024-02"]) {
+                assert.equal((await api.send("GET", path)).status, 401);
+                assert.equal((await api.send("GET", path, undefined, "Bearer invalid")).status, 401);
+            }
+            assert.equal((await api.send("PUT", "/budgets/bad", "{")).status, 401);
+            for (const month of ["2024-1", "2024-00", "2024-13", "0000-10", "2024-01-01", "abc", "2024-02%20"]) {
+                for (const path of ["/reports/" + month, "/budgets/" + month, "/expenses?month=" + month]) {
+                    assert.equal((await monthly("GET", path)).status, 400);
+                }
+                assert.equal((await monthly("PUT", "/budgets/" + month, { amount: "5" })).status, 400);
+            }
+            for (const query of ["?month=", "?month=2024-02&month=2024-03"]) {
+                assert.equal((await request("GET", query)).status, 400);
+            }
+        });
+
+        await t.test("unset reads and invalid budget submissions never create a row", async () => {
+            assert.deepEqual((await monthly("GET", budget)).data, { month: "2024-02", amount: null });
+            for (const amount of [undefined, null, true, 12.35, [], {}, "", "0", "0.00", "-1", "1e2", "1.234",
+                " 2", ".1", "1.", "100000000", "Infinity", "NaN"]) {
+                assert.equal((await monthly("PUT", budget, { amount })).status, 400);
+            }
+            assert.equal((await monthly("PUT", budget, "{}", first.token, "text/plain")).status, 415);
+            assert.equal((await client.query("SELECT id FROM budgets")).rowCount, 0);
+        });
+
+        await t.test("budget persists across API instances and schema reapplication, isolated by owner and month", async t => {
+            const put = await monthly("PUT", budget, { amount: "99999999.99", user_id: second.user.id });
+            assert.equal(put.status, 200);
+            assert.deepEqual(put.data, { month: "2024-02", amount: "99999999.99" });
+            const original = (await client.query("SELECT id, created_at FROM budgets")).rows[0];
+            await client.query(sql);
+            const fresh = await startApi(t, client);
+            assert.deepEqual((await fresh.send("GET", budget, undefined, "Bearer " + first.token)).data, put.data);
+            assert.equal((await monthly("GET", budget, undefined, second.token)).data.amount, null);
+            assert.equal((await monthly("PUT", budget, { amount: "5", user_id: first.user.id }, second.token)).data.amount, "5.00");
+            assert.equal((await monthly("GET", "/budgets/2024-03")).data.amount, null);
+            assert.equal((await monthly("PUT", "/budgets/2024-03", { amount: "0.01" })).status, 200);
+            assert.equal((await monthly("PUT", budget, { amount: "0.2" })).data.amount, "0.20");
+            assert.equal((await monthly("GET", budget + "?user_id=" + second.user.id)).data.amount, "0.20");
+            assert.equal((await monthly("GET", budget, undefined, second.token)).data.amount, "5.00");
+            assert.equal((await monthly("GET", "/budgets/2024-03")).data.amount, "0.01");
+            const updated = await client.query(
+                "SELECT id, created_at FROM budgets WHERE user_id = $1 AND month = $2 AND updated_at >= created_at",
+                [first.user.id, "2024-02-01"]);
+            assert.deepEqual(updated.rows, [original]);
+        });
+
+        await t.test("concurrent HTTP budget upserts leave exactly one complete value", async () => {
+            const amounts = ["11.11", "22.22", "33.33"];
+            const path = "/budgets/2024-04";
+            const results = await Promise.all(amounts.map(amount => monthly("PUT", path, { amount })));
+            assert.deepEqual(results.map(r => r.status), [200, 200, 200]);
+            assert.deepEqual(results.map(r => r.data.amount), amounts);
+            assert.ok(amounts.includes((await monthly("GET", path)).data.amount));
+            assert.equal((await client.query("SELECT id FROM budgets WHERE user_id = $1 AND month = $2",
+                [first.user.id, "2024-04-01"])).rowCount, 1);
+        });
+
+        await t.test("budget constraints guard dates, positive amounts, FK and uniqueness", async () => {
+            for (const [owner, month, amount, code] of [
+                [first.user.id, "2024-01-02", "10", "23514"], [first.user.id, "2024-01-01", "0", "23514"],
+                [first.user.id, "2024-01-01", "NaN", "23514"], [999, "2024-01-01", "1", "23503"],
+                [first.user.id, "2024-02-01", "1", "23505"]
+            ]) {
+                await client.query("SAVEPOINT invalid_budget");
+                await assert.rejects(client.query("INSERT INTO budgets (user_id, month, amount) VALUES ($1, $2, $3)",
+                    [owner, month, amount]), { code });
+                await client.query("ROLLBACK TO SAVEPOINT invalid_budget");
+            }
+        });
+
+        await t.test("monthly reports, filtered lists and trends exclude peers and unowned rows across date boundaries", async () => {
+            await client.query("SAVEPOINT reporting");
+            const report = async (month, token) => {
+                const result = await monthly("GET", "/reports/" + month, undefined, token);
+                assert.equal(result.status, 200);
+                assert.equal(result.headers.get("cache-control"), "no-store");
+                return result.data;
+            };
+            const empty = await report("2024-01");
+            assert.deepEqual([empty.spent, empty.transactions, empty.categories, empty.expenses, empty.budget, empty.remaining],
+                ["0.00", 0, [], [], null, null]);
+            assert.deepEqual((await request("GET", "?month=2024-01")).data, []);
+            assert.ok(empty.trend.length === 6 && empty.trend.every(row => row.amount === "0.00"));
+            await other("POST", "", { ...expense, amount: "500" });
+            for (const [date, amount, category = "Food"] of [
+                ["2023-08-31", "9"], ["2023-09-01", "1"], ["2023-12-31", "2"], ["2024-01-31", "3"],
+                ["2024-02-01", "0.10"], ["2024-02-29", "0.20", "Travel"], ["2024-02-29", "0.01"],
+                ["2024-03-01", "4"]
+            ]) {
+                assert.equal((await request("POST", "", { ...expense, date, amount, category })).status, 201);
+            }
+            const data = await report("2024-02");
+            assert.deepEqual([data.month, data.spent, data.transactions, data.budget, data.remaining],
+                ["2024-02", "0.31", 3, "0.20", "-0.11"]);
+            assert.deepEqual(data.categories, [{ category: "Travel", amount: "0.20" }, { category: "Food", amount: "0.11" }]);
+            assert.deepEqual(data.trend.map(row => [row.month, row.amount]), [
+                ["2023-09", "1.00"], ["2023-10", "0.00"], ["2023-11", "0.00"],
+                ["2023-12", "2.00"], ["2024-01", "3.00"], ["2024-02", "0.31"]
+            ]);
+            assert.deepEqual(data.expenses, (await request("GET", "?month=2024-02&user_id=" + second.user.id)).data);
+            assert.deepEqual(data.expenses.map(row => row.amount), ["0.01", "0.20", "0.10"]);
+            assert.deepEqual(data.expenses.map(row => row.date), ["2024-02-29", "2024-02-29", "2024-02-01"]);
+            assert.deepEqual((await report("2024-02", second.token)).expenses, (await other("GET")).data);
+            assert.equal((await report("2024-02", second.token)).spent, "500.00");
+            assert.equal((await report("2024-01")).remaining, null);
+            const path = "/" + data.expenses[0].id;
+            await request("PUT", path, { ...expense, date: "2024-01-01", amount: "99999999.99" });
+            const moved = await report("2024-02");
+            assert.equal(moved.spent, "0.30");
+            assert.equal(moved.trend[4].amount, "100000002.99");
+            const january = await report("2024-01");
+            assert.equal(january.spent, "100000002.99");
+            assert.equal(january.expenses.find(row => row.id === data.expenses[0].id).date, "2024-01-01");
+            assert.ok(!moved.expenses.some(row => row.id === data.expenses[0].id));
+            await request("DELETE", path);
+            assert.equal((await report("2024-02")).trend[4].amount, "3.00");
+            await client.query("ROLLBACK TO SAVEPOINT reporting");
         });
 
         await t.test("both users can access only their own rows; forged owners and unowned records stay isolated", async () => {

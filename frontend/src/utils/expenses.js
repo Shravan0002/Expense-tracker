@@ -1,6 +1,4 @@
 export const categories = ['Food', 'Travel', 'Shopping', 'Bills', 'Other'];
-// Preserve the original browser-only guard, not a monthly or server-side budget.
-export const limitPaise = 25_000 * 100;
 export const defaultFilters = { search: '', category: '', sort: 'latest' };
 
 const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
@@ -16,8 +14,15 @@ export function todayInIndia(now = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
+// Validate the calendar day without converting it to the viewer's local time.
+export function isCalendarDate(date) {
+  return typeof date === 'string' && /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(date) &&
+    Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+}
+
 // Keep DATE strings as-is for inputs, requests and sorting. Anchor only for display.
 export function formatDate(date) {
+  if (!isCalendarDate(date)) return 'Date unavailable';
   return displayDate.format(new Date(date + 'T12:00:00+05:30'));
 }
 
@@ -27,33 +32,36 @@ export function paise(amount) {
 }
 
 export function money(value) {
-  return currency.format(value / 100);
+  // Pass a decimal string so even totals beyond Number's safe range keep their paise.
+  const digits = String(value).replace(/^-/, '').padStart(3, '0');
+  return currency.format((value < 0 ? '-' : '') + digits.slice(0, -2) + '.' + digits.slice(-2));
 }
 
 export function totalPaise(expenses) {
   return expenses.reduce((sum, expense) => sum + paise(expense.amount), 0);
 }
 
-export function expenseError({ description, category, amount, date }, available) {
+export function amountError(amount) {
+  return /^\d{1,8}(\.\d{1,2})?$/.test(amount) && paise(amount) > 0
+    ? '' : 'Enter ₹0.01 to ₹9,99,99,999.99 with at most two decimal places.';
+}
+
+export function expenseError({ description, category, amount, date }) {
   if (!description.trim() || description.trim().length > 80 || description.includes('\0')) {
     return 'Enter a description of 1 to 80 characters.';
   }
-  if (!/^\d{1,8}(\.\d{1,2})?$/.test(amount) || paise(amount) < 1) {
-    return 'Enter ₹0.01 to ₹9,99,99,999.99 with at most two decimal places.';
-  }
-  if (paise(amount) > available) return 'This expense exceeds your remaining balance.';
+  const problem = amountError(amount);
+  if (problem) return problem;
   if (!categories.includes(category)) return 'Choose a valid category.';
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000') ||
-      !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date ||
-      date > todayInIndia()) {
+  if (!isCalendarDate(date) || date > todayInIndia()) {
     return 'Choose a valid date no later than today in India.';
   }
   return '';
 }
 
 const comparisons = {
-  latest: (a, b) => b.date.localeCompare(a.date),
-  oldest: (a, b) => a.date.localeCompare(b.date),
+  latest: (a, b) => String(b.date).localeCompare(a.date),
+  oldest: (a, b) => String(a.date).localeCompare(b.date),
   high: (a, b) => paise(b.amount) - paise(a.amount),
   low: (a, b) => paise(a.amount) - paise(b.amount),
 };

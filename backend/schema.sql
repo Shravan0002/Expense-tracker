@@ -50,3 +50,14 @@ BEGIN
             CHECK (btrim(description) <> '');
     END IF;
 END $$;
+
+-- No default budget or backfill. A missing row means "not set".
+CREATE TABLE IF NOT EXISTS budgets (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES users(id),
+    month date NOT NULL CHECK (isfinite(month) AND extract(day FROM month) = 1),
+    amount numeric(10, 2) NOT NULL CHECK (amount > 0 AND amount <> 'NaN'::numeric),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, month)
+);

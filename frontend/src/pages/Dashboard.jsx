@@ -4,7 +4,11 @@ import ExpenseForm from '../components/ExpenseForm.jsx';
 import ExpenseList from '../components/ExpenseList.jsx';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
-import { limitPaise, money, totalPaise } from '../utils/expenses.js';
+import MonthlySummary from '../components/MonthlySummary.jsx';
+import Analytics from '../components/Analytics.jsx';
+import { todayInIndia } from '../utils/expenses.js';
+import { adjacentMonth, monthLabel } from '../utils/report.js';
+import { downloadReport } from '../utils/csv.js';
 
 function Navbar({ user, logout }) {
   return <header>
@@ -16,44 +20,89 @@ function Navbar({ user, logout }) {
   </header>;
 }
 
-function SummaryCards({ spent, count }) {
-  return <section className="summary" aria-label="All expenses">
-    <div className="card featured"><span><Icon name="rupee" />Total spending</span><strong>{money(spent)}</strong></div>
-    <div className="card"><span><Icon name="receipt" />Total expenses</span><strong>{count}</strong></div>
-    <div className="card"><span><Icon name="wallet" />Balance left</span>
-      <strong>{money(limitPaise - spent)}</strong><small>of {money(limitPaise)} · fixed limit</small>
-    </div>
-  </section>;
+function MonthPicker({ month, change, busy }) {
+  return <div className="picker">
+    <button className="icon-button" aria-label="Previous month" disabled={busy || month === '0001-01'}
+      onClick={() => change(adjacentMonth(month, -1))}><Icon name="left" /></button>
+    <input aria-label="Report month" type="month" min="0001-01" max="9999-12" value={month}
+      disabled={busy} onChange={event => {
+        const value = event.target.value;
+        if (/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(value)) change(value);
+      }} />
+    <button className="icon-button" aria-label="Next month" disabled={busy || month === '9999-12'}
+      onClick={() => change(adjacentMonth(month, 1))}><Icon name="right" /></button>
+  </div>;
 }
 
 export default function Dashboard() {
   const { session } = useAuth();
   const { api } = session;
-  const [expenses, setExpenses] = useState(null);
+  const [month, setMonth] = useState(() => todayInIndia().slice(0, 7));
+  const [report, setReport] = useState(null);
   const [attempt, setAttempt] = useState(0);
+  const [loadError, setLoadError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(null);
+  const [budgetOpen, setBudgetOpen] = useState(false);
   const [deleting, setDeleting] = useState(null);
   const [pending, setPending] = useState('');
   const [notice, setNotice] = useState('');
+  const [exportStatus, setExportStatus] = useState('');
 
   useEffect(() => {
-    let active = true;
-    api.list().then(rows => {
-      if (active) setExpenses(rows);
+    const controller = new AbortController();
+    api.report(month, controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      setReport(data);
+      setRefreshing(false);
     }).catch(err => {
-      if (active) setError(err.message);
+      if (controller.signal.aborted) return;
+      setLoadError(err.message);
+      setRefreshing(false);
+      setReport(null);
     });
-    return () => { active = false; };
-  }, [api, attempt]);
+    return () => controller.abort();
+  }, [api, month, attempt]);
+
+  function changeMonth(value) {
+    if (pending || value === month) return;
+    setExportStatus('');
+    setMonth(value);
+    setReport(null);
+    setEditing(null);
+    setBudgetOpen(false);
+    setNotice('');
+    setError('');
+    setLoadError('');
+  }
+
+  function refresh() {
+    setExportStatus('');
+    setLoadError('');
+    setRefreshing(true);
+    setAttempt(current => current + 1);
+  }
+
+  function exportCsv() {
+    try {
+      downloadReport(report);
+      setExportStatus(report.expenses.length ? 'dates' : 'empty');
+    } catch (err) {
+      setExportStatus(err instanceof RangeError ? 'invalid-date' : 'error');
+    }
+  }
 
   async function run(action, operation) {
-    if (pending) return;
+    if (pending || refreshing) return;
     setPending(action);
     setError('');
     setNotice('');
     try {
       await operation();
+      // Never patch a filtered list or a single chart. Re-read the entire snapshot;
+      // unselected months are fetched fresh on entry, including after a date edit.
+      if (action !== 'edit') refresh();
       return true;
     } catch (err) {
       if (err.name !== 'AbortError') setError(err.message);
@@ -64,48 +113,74 @@ export default function Dashboard() {
   }
 
   function edit(id) {
-    run('edit', async () => {
-      const row = await api.get(id);
-      setEditing(row);
-    });
+    run('edit', async () => setEditing(await api.get(id)));
   }
 
   function save(fields) {
     return run('save', async () => {
       const row = await api.save(editing?.id, fields);
-      setExpenses(current => [row, ...current.filter(item => item.id !== row.id)]);
       setEditing(null);
-      setNotice(editing ? 'Expense updated.' : 'Expense added.');
+      const destination = row.date.slice(0, 7);
+      setNotice(destination !== month ? 'Expense saved in ' + monthLabel(destination) + '.'
+        : editing ? 'Expense updated.' : 'Expense added.');
+    });
+  }
+
+  function saveBudget(amount) {
+    run('budget', async () => {
+      await api.setBudget(month, amount);
+      setBudgetOpen(false);
+      setNotice('Budget saved.');
     });
   }
 
   function remove() {
     run('delete', async () => {
       await api.remove(deleting.id);
-      setExpenses(current => current.filter(item => item.id !== deleting.id));
       if (editing?.id === deleting.id) setEditing(null);
       setDeleting(null);
       setNotice('Expense deleted.');
     });
   }
 
-  const spent = expenses && totalPaise(expenses);
+  const busy = pending || (refreshing ? 'refresh' : '');
+  const expensePending = busy || (budgetOpen ? 'budget' : '');
   return <>
     <Navbar user={session.user} logout={session.logout} />
     <main className="container dashboard">
-      <h1>Overview</h1>
-      {!expenses ? error ? (
+      <div className="toolbar">
+        <h1>Monthly report</h1>
+        <MonthPicker month={month} change={changeMonth} busy={!!pending} />
+        <button className="secondary export" disabled={!report || !!busy}
+          title="Export all transactions for the selected month" onClick={exportCsv}>
+          <Icon name="download" />Export CSV
+        </button>
+      </div>
+      {exportStatus === 'error' && <ErrorMessage message="Could not download the CSV. Please try again." />}
+      {exportStatus === 'invalid-date' && <ErrorMessage
+        message="CSV not exported. Check that every expense has a valid date in this month." />}
+      {exportStatus === 'dates' && <p className="export-tip" role="status">
+        If Excel shows ####, double-click the divider between columns E and F to widen Date.
+        To keep YYYY-MM-DD, import the Date column as Text.
+      </p>}
+      {exportStatus === 'empty' && <p className="export-tip" role="status">No expenses this month. The CSV contains only column headings.</p>}
+      {loadError ? (
         <div className="card">
-          <ErrorMessage message={error} />
-          <button className="secondary" onClick={() => { setError(''); setAttempt(attempt + 1); }}>Try again</button>
+          {notice && <p>{notice}</p>}
+          <ErrorMessage message={loadError} />
+          <button className="secondary" onClick={refresh}>Try again</button>
         </div>
-      ) : <p role="status">Loading expenses…</p> : (
+      ) : !report ? <p role="status">Loading monthly report…</p> : (
         <>
-          <SummaryCards spent={spent} count={expenses.length} />
+          <MonthlySummary report={report} editing={budgetOpen} pending={busy} error={error}
+            open={() => { setBudgetOpen(true); setError(''); setNotice(''); }}
+            cancel={() => { setBudgetOpen(false); setError(''); }} save={saveBudget} />
+          <Analytics report={report} />
           <div className="workspace">
-            <ExpenseForm editing={editing} available={limitPaise - spent} save={save} pending={pending}
-              cancel={() => { setEditing(null); setError(''); }} error={!deleting && error} notice={notice} />
-            <ExpenseList expenses={expenses} edit={edit} pending={pending}
+            <ExpenseForm editing={editing} month={month} save={save} pending={expensePending}
+              cancel={() => { setEditing(null); setError(''); }} error={!budgetOpen && !deleting && error}
+              notice={refreshing ? 'Updating report…' : notice} />
+            <ExpenseList expenses={report.expenses} edit={edit} pending={expensePending}
               askDelete={item => { setError(''); setNotice(''); setDeleting(item); }} />
           </div>
           {deleting && <ConfirmDialog item={deleting} confirm={remove} busy={pending === 'delete'}

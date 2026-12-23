@@ -43,17 +43,18 @@ export function authenticate(register, email, password) {
 
 export function createExpenseApi(token, onUnauthorized) {
   const controller = new AbortController();
-  function send(suffix = '', method, body) {
-    return request('/expenses' + suffix, {
-      method, body, token, onUnauthorized, signal: controller.signal,
-    });
+  function send(path, method, body, signal) {
+    const lifetime = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    return request(path, { method, body, token, onUnauthorized, signal: lifetime });
   }
   return {
-    list: () => send(),
-    get: id => send('/' + id),
+    list: () => send('/expenses'),
+    report: (month, signal) => send('/reports/' + encodeURIComponent(month), 'GET', undefined, signal),
+    setBudget: (month, amount) => send('/budgets/' + encodeURIComponent(month), 'PUT', { amount }),
+    get: id => send('/expenses/' + id),
     save: (id, { description, amount, category, date }) =>
-      send(id ? '/' + id : '', id ? 'PUT' : 'POST', { description, amount, category, date }),
-    remove: id => send('/' + id, 'DELETE'),
+      send(id ? '/expenses/' + id : '/expenses', id ? 'PUT' : 'POST', { description, amount, category, date }),
+    remove: id => send('/expenses/' + id, 'DELETE'),
     cancel: () => controller.abort(),
   };
 }

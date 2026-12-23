@@ -45,6 +45,14 @@ function validateCredentials(req, res, next) {
     next();
 }
 
+function validMonth(value) {
+    return typeof value === "string" && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(value);
+}
+
+function validAmount(value) {
+    return /^\d{1,8}(\.\d{1,2})?$/.test(value) && /[1-9]/.test(value);
+}
+
 function validateExpense(req, res, next) {
     if (!req.is("application/json")) {
         return res.status(415).json({ error: "Send the expense as application/json." });
@@ -57,8 +65,7 @@ function validateExpense(req, res, next) {
     }
 
     // Validate before PostgreSQL can round excess decimal places.
-    if (!["number", "string"].includes(typeof amount) ||
-        !/^\d{1,8}(\.\d{1,2})?$/.test(String(amount)) || Number(amount) <= 0) {
+    if (!["number", "string"].includes(typeof amount) || !validAmount(String(amount))) {
         return res.status(400).json({ error: "Amount must be 0.01 to 99999999.99 with at most two decimals." });
     }
 
@@ -79,4 +86,4 @@ function validateExpense(req, res, next) {
     next();
 }
 
-module.exports = { isValidId, validateId, validateExpense, validateCredentials };
+module.exports = { isValidId, validateId, validateExpense, validateCredentials, validMonth, validAmount };

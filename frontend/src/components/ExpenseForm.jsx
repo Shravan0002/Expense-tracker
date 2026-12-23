@@ -1,21 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
-import { categories, expenseError, paise, todayInIndia } from '../utils/expenses.js';
+import { categories, expenseError, todayInIndia } from '../utils/expenses.js';
 import { ErrorMessage, Icon } from './Shared.jsx';
 
-function blankExpense() {
-  return { description: '', amount: '', category: categories[0], date: todayInIndia() };
+function blankExpense(month) {
+  const today = todayInIndia();
+  return { description: '', amount: '', category: categories[0], date: month === today.slice(0, 7) ? today : month + '-01' };
 }
 
-export default function ExpenseForm({ editing, available, save, pending, cancel, error, notice }) {
+export default function ExpenseForm({ editing, month, save, pending, cancel, error, notice }) {
   const description = useRef(null);
-  const [fields, setFields] = useState(blankExpense);
+  const [fields, setFields] = useState(() => blankExpense(month));
   const [problem, setProblem] = useState('');
 
   useEffect(() => {
-    setFields(editing || blankExpense());
+    setFields(editing || blankExpense(month));
     setProblem('');
     if (editing) description.current.focus();
-  }, [editing]);
+  }, [editing, month]);
 
   function change(event) {
     const { name, value } = event.target;
@@ -25,11 +26,11 @@ export default function ExpenseForm({ editing, available, save, pending, cancel,
 
   async function submit(event) {
     event.preventDefault();
-    const message = expenseError(fields, available + (editing ? paise(editing.amount) : 0));
+    const message = expenseError(fields);
     setProblem(message);
     if (message || pending) return;
     const saved = await save({ ...fields, description: fields.description.trim() });
-    if (saved) setFields(blankExpense());
+    if (saved) setFields(blankExpense(month));
   }
 
   return <section className="card editor">
