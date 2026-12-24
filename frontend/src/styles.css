@@ -53,6 +53,9 @@ button:disabled { cursor: wait; opacity: .65; }
 .secondary:hover, .icon-button:hover { background: #eef6f3; }
 .link { color: var(--green); }
 .link:hover { text-decoration: underline; }
+a.link { font-weight: 600; text-decoration: none; }
+.forgot { display: block; text-align: right; font-size: .9rem; margin-top: 8px; }
+.recovery-links { display: grid; gap: 12px; margin-top: 22px; }
 .icon-button { height: 40px; width: 40px; color: var(--muted); border-radius: 8px; }
 .error, .notice { padding: 11px 14px; border-radius: 8px; font-size: .9rem; }
 .error { color: #932522; background: #fff0ee; }

@@ -41,6 +41,14 @@ export function authenticate(register, email, password) {
   });
 }
 
+export function requestPasswordReset(email) {
+  return request('/auth/forgot-password', { method: 'POST', body: { email } });
+}
+
+export function resetPassword(token, password) {
+  return request('/auth/reset-password', { method: 'POST', body: { token, password } });
+}
+
 export function createExpenseApi(token, onUnauthorized) {
   const controller = new AbortController();
   function send(path, method, body, signal) {

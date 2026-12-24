@@ -13,7 +13,14 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("DB_PORT must be an integer from 1 to 65535.");
 }
 
+const local = ["127.0.0.1", "localhost", "::1"].includes(process.env.DB_HOST);
+const ssl = process.env.DB_SSL ?? (local ? "false" : "true");
+if (!["true", "false"].includes(ssl) || (!local && ssl !== "true" && process.env.NODE_ENV === "production")) {
+    throw new Error("Use DB_SSL=true for remote production databases.");
+}
+
 const pool = new Pool({
+    ssl: ssl === "true" ? { rejectUnauthorized: true } : false,
     user: process.env.DB_USER,
     host: process.env.DB_HOST,
     database: process.env.DB_NAME,
@@ -22,9 +29,8 @@ const pool = new Pool({
     connectionTimeoutMillis: 5000
 });
 
-pool.on("error", (error) => {
-    console.error("Idle database connection failed:", error.code || "unknown error");
+pool.on("error", () => {
+    console.error("Idle database connection failed.");
 });
 
 module.exports = pool;
-

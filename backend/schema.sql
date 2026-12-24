@@ -6,6 +6,14 @@ CREATE TABLE IF NOT EXISTS users (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- One outstanding link per user. Reissuing replaces it; consuming it also revokes JWTs.
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS reset_token_hash text,
+    ADD COLUMN IF NOT EXISTS reset_expires_at timestamptz;
+CREATE UNIQUE INDEX IF NOT EXISTS users_reset_token_idx ON users (reset_token_hash)
+    WHERE reset_token_hash IS NOT NULL;
+
 -- The existing API and expense rows use the category name as the key.
 CREATE TABLE IF NOT EXISTS categories (
     name varchar(50) PRIMARY KEY CHECK (btrim(name) <> '')

@@ -20,7 +20,7 @@ async function setup() {
     }
 }
 
-setup().catch((error) => {
-    console.error("Database setup failed:", error.code || "unknown error");
+setup().catch(() => {
+    console.error("Database setup failed. Check configuration, permissions and schema compatibility.");
     process.exitCode = 1;
 }).finally(() => pool.end());

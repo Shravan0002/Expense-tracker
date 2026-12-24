@@ -1,4 +1,6 @@
+const fs = require("node:fs");
 const path = require("node:path");
+const createMailer = require("./mailer");
 const express = require("express");
 const createAuth = require("./auth");
 const { validateId, validateExpense, validMonth } = require("./validation");
@@ -7,16 +9,45 @@ const monthlyRoutes = require("./monthly");
 // Return a calendar date rather than converting local midnight to a UTC timestamp.
 const fields = "id, description, amount, category, to_char(date, 'YYYY-MM-DD') AS date";
 
-function createApp(db, env = process.env) {
+function createApp(db, env = process.env, transport) {
     const app = express();
-    const auth = createAuth(db, env);
+    const production = env.NODE_ENV === "production";
+    const auth = createAuth(db, env, createMailer(env, transport));
     app.disable("x-powered-by");
 
-    // Only serve the three public files, never the repository or backend/.env.
-    for (const file of ["index.html", "style.css", "script.js"]) {
-        app.get("/" + file, (req, res) => res.sendFile(path.join(__dirname, "..", file)));
+    if (env.TRUST_PROXY && env.TRUST_PROXY !== "loopback") throw new Error("Invalid TRUST_PROXY.");
+    if (env.TRUST_PROXY === "loopback") app.set("trust proxy", "loopback");
+    app.use((req, res, next) => {
+        res.set({
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY"
+        });
+        if (production) {
+            res.set("Strict-Transport-Security", "max-age=31536000");
+            res.set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; object-src 'none'; " +
+                "base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+        }
+        next();
+    });
+
+    if (production) {
+        const build = path.join(__dirname, "..", "frontend", "dist", "production");
+        const index = path.join(build, "index.html");
+        fs.accessSync(index, fs.constants.R_OK);
+        app.use("/assets", express.static(path.join(build, "assets"), {
+            index: false, redirect: false, dotfiles: "ignore",
+            setHeaders: res => res.set("Cache-Control", "public, max-age=31536000, immutable")
+        }));
+        // Explicit navigation routes: unknown API paths and private files stay JSON 404s.
+        app.get(["/", "/index.html", "/forgot-password", "/reset-password"], (req, res) => res.sendFile(index));
+    } else {
+        for (const file of ["index.html", "style.css", "script.js"]) {
+            app.get("/" + file, (req, res) => res.sendFile(path.join(__dirname, "..", file)));
+        }
+        app.get("/", (req, res) => res.sendFile(path.join(__dirname, "..", "index.html")));
     }
-    app.get("/", (req, res) => res.sendFile(path.join(__dirname, "..", "index.html")));
 
     // The React client uses same-origin /api through Vite. No cross-origin grants.
     // The client sends plain JSON. Do not decompress untrusted request bodies.
@@ -100,7 +131,7 @@ function handleError(error, req, res, next) {
     if (error.code === "23503" && error.constraint === "expenses_category_fk") {
         return res.status(400).json({ error: "Unknown category." });
     }
-    console.error("Request failed:", error.code || "internal error");
+    console.error("Request failed.");
     res.status(500).json({ error: "Internal server error" });
 }
 

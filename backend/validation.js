@@ -29,19 +29,27 @@ function normalizeEmail(value) {
     return email;
 }
 
-function validateCredentials(req, res, next) {
+function validateEmail(req, res, next) {
     if (!req.is("application/json")) {
         return res.status(415).json({ error: "Send credentials as application/json." });
     }
     const email = normalizeEmail(req.body?.email);
-    const password = req.body?.password;
     if (!email) return res.status(400).json({ error: "Enter a valid email address." });
+    req.email = email;
+    next();
+}
+
+function validatePassword(req, res, next) {
+    if (!req.is("application/json")) {
+        return res.status(415).json({ error: "Send credentials as application/json." });
+    }
+    const password = req.body?.password;
     // Count Unicode code points for the minimum, but bytes for bcrypt's truncation limit.
     if (typeof password !== "string" || !password.isWellFormed() ||
         Buffer.byteLength(password, "utf8") > 72 || [...password].length < 8) {
         return res.status(400).json({ error: "Password must be at least 8 characters and at most 72 UTF-8 bytes." });
     }
-    req.credentials = { email, password };
+    req.credentials = { email: req.email, password };
     next();
 }
 
@@ -86,4 +94,4 @@ function validateExpense(req, res, next) {
     next();
 }
 
-module.exports = { isValidId, validateId, validateExpense, validateCredentials, validMonth, validAmount };
+module.exports = { isValidId, validateId, validateExpense, normalizeEmail, validateEmail, validatePassword, validMonth, validAmount };

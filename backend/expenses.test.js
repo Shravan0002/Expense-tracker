@@ -1,7 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { randomBytes, randomUUID } = require("node:crypto");
+const { createHash, randomBytes, randomUUID } = require("node:crypto");
 const { gzipSync } = require("node:zlib");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -15,8 +15,8 @@ const expense = { description: "Lunch", amount: 12.5, category: "Food", date: "2
 const alice = { email: "alice@example.test", password: randomBytes(16).toString("hex") };
 const bob = { email: "bob@example.test", password: "😀".repeat(18) }; // Exactly 72 bytes.
 
-async function startApi(t, db, settings = env) {
-    const server = createApp(db, settings).listen(0, "127.0.0.1");
+async function startApi(t, db, settings = env, mailer) {
+    const server = createApp(db, settings, mailer).listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(() => new Promise((resolve) => server.close(resolve)));
     const base = `http://127.0.0.1:${server.address().port}/api`;
@@ -50,12 +50,15 @@ function checkSession(response, status, email) {
     const claims = jwt.verify(token, env.JWT_SECRET, { algorithms: ["HS256"] });
     assert.equal(claims.sub, String(user.id));
     assert.equal(claims.exp - claims.iat, 3600);
-    assert.deepEqual(Object.keys(claims).sort(), ["exp", "iat", "sub"]);
+    assert.deepEqual(Object.keys(claims).sort(), ["exp", "iat", "sub", "ver"]);
+    assert.equal(claims.ver, 0);
     return response.data;
 }
 
 test("expense API with PostgreSQL", async (t) => {
     t.after(() => pool.end());
+    assert.ok(["localhost", "127.0.0.1", "::1"].includes(pool.options.host) &&
+        process.env.NODE_ENV !== "production", "Use a local development database for tests.");
     const client = await pool.connect();
     try {
         // Every query, including DELETE, uses this connection and a brand-new schema.
@@ -69,13 +72,14 @@ test("expense API with PostgreSQL", async (t) => {
         // HTTP requests can overlap, but pg requires serial queries on the one
         // connection holding this uncommitted schema. Production uses a pool.
         let tail = Promise.resolve();
-        const api = await startApi(t, {
+        const db = {
             query(...args) {
                 const result = tail.then(() => client.query(...args));
                 tail = result.catch(() => {});
                 return result;
             }
-        });
+        };
+        const api = await startApi(t, db);
         // An unassigned row must stay invisible even to the very first signup.
         const legacy = (await client.query(
             "INSERT INTO expenses (description, amount, category, date) VALUES ($1, $2, $3, $4) RETURNING *",
@@ -168,13 +172,15 @@ test("expense API with PostgreSQL", async (t) => {
 
         await t.test("reject malformed, expired, tampered, wrong-algorithm and invalid-identity tokens", async () => {
             const sub = String(first.user.id);
-            const sign = (claims, options) => jwt.sign(claims, env.JWT_SECRET, options);
+            const sign = (claims, options) => jwt.sign({ ver: 0, ...claims }, env.JWT_SECRET, options);
             const [header, payload, signature] = first.token.split(".");
             const altered = (signature[0] === "a" ? "b" : "a") + signature.slice(1);
             for (const authorization of [
                 "Basic " + first.token, "Bearer", "Bearer malformed", "Bearer " + first.token + " extra",
                 "Bearer " + [header, payload, altered].join("."),
                 "Bearer " + sign({ sub }, { expiresIn: -1 }),
+                "Bearer " + sign({ sub, ver: undefined }, { expiresIn: 60 }),
+                "Bearer " + sign({ sub, ver: "0" }, { expiresIn: 60 }),
                 "Bearer " + sign({ sub }),
                 "Bearer " + sign({ sub }, { algorithm: "HS384", expiresIn: 60 }),
                 ...[undefined, 1, "0", "1.5", "2147483648", "999999"].map(id =>
@@ -436,6 +442,77 @@ test("expense API with PostgreSQL", async (t) => {
             const unchanged = await client.query("SELECT * FROM expenses WHERE id = $1", [legacy.id]);
             assert.deepEqual(unchanged.rows, [legacy]);
         });
+
+        await t.test("recovery hides membership, rotates links, throttles mail and enforces expiry", async t => {
+            const messages = [];
+            const settings = { ...env, APP_ORIGIN: "https://app.example.test", SMTP_FROM: "help@example.test" };
+            const recovery = await startApi(t, db, settings, async mail => { messages.push(mail); });
+            async function forgot(email) {
+                const response = await recovery.auth("forgot-password", { email });
+                assert.equal(response.status, 202);
+                assert.equal(response.headers.get("cache-control"), "no-store");
+                assert.deepEqual(Object.keys(response.data), ["message"]);
+                // Delivery starts after the response. Wait for the serialized lookup.
+                await tail;
+                return response.data;
+            }
+            const password = " " + randomUUID() + " ";
+            const reset = (token, value = password) => recovery.auth("reset-password", { token, password: value });
+            function tokenAt(index) {
+                const { from, to, text } = messages[index];
+                assert.equal(from, settings.SMTP_FROM);
+                assert.equal(to, alice.email);
+                assert.ok(text.includes("15 minutes"));
+                const url = new URL(text.split("\n\n")[1]);
+                assert.ok(url.origin === settings.APP_ORIGIN && url.pathname === "/reset-password" && !url.search);
+                assert.ok(/^#token=[a-f0-9]{64}$/.test(url.hash));
+                return url.hash.slice(7);
+            }
+
+            assert.equal((await recovery.auth("forgot-password", { email: "invalid" })).status, 400);
+            const generic = await forgot("absent@example.test");
+            assert.equal(messages.length, 0);
+            assert.deepEqual(await forgot(" ALICE@example.test "), generic);
+            const expired = tokenAt(0);
+            const stored = await client.query(
+                `SELECT reset_token_hash, extract(epoch FROM reset_expires_at - clock_timestamp()) AS seconds
+                 FROM users WHERE id = $1`, [first.user.id]);
+            assert.ok(stored.rows[0].reset_token_hash === createHash("sha256").update(expired).digest("hex"));
+            assert.ok(stored.rows[0].seconds > 890 && stored.rows[0].seconds <= 900);
+            await client.query("UPDATE users SET reset_expires_at = clock_timestamp() WHERE id = $1", [first.user.id]);
+            const bad = await reset(expired);
+            assert.equal(bad.status, 400);
+            assert.deepEqual((await reset("malformed")).data, bad.data);
+            await forgot(alice.email);
+            const replaced = tokenAt(1);
+            await forgot(alice.email);
+            const current = tokenAt(2);
+            assert.ok(current !== replaced && current !== expired);
+            assert.deepEqual(await forgot(" Alice@EXAMPLE.test "), generic);
+            assert.equal(messages.length, 3);
+            assert.deepEqual((await reset(replaced)).data, bad.data);
+            for (const value of ["short", "😀".repeat(19)]) assert.equal((await reset(current, value)).status, 400);
+            assert.equal((await request("GET")).status, 200);
+
+            const results = await Promise.all([reset(current), reset(current)]);
+            assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+            assert.deepEqual((await reset(current)).data, bad.data);
+            const user = (await client.query(
+                "SELECT password_hash, token_version, reset_token_hash, reset_expires_at FROM users WHERE id = $1",
+                [first.user.id])).rows[0];
+            assert.equal(bcrypt.getRounds(user.password_hash), 12);
+            assert.ok(await bcrypt.compare(password, user.password_hash));
+            assert.equal(user.token_version, 1);
+            assert.ok(user.reset_token_hash === null && user.reset_expires_at === null);
+            assert.equal((await request("GET")).status, 401);
+            assert.equal((await monthly("GET", "/reports/2024-02")).status, 401);
+            assert.equal((await other("GET")).status, 200);
+            const loginApi = await startApi(t, db);
+            assert.equal((await loginApi.auth("login", alice)).status, 401);
+            const login = await loginApi.auth("login", { email: alice.email, password });
+            assert.equal(login.status, 200);
+            assert.equal((await loginApi.expensesFor(login.data.token)("GET")).status, 200);
+        });
     } finally {
         try {
             await client.query("ROLLBACK");
@@ -443,6 +520,18 @@ test("expense API with PostgreSQL", async (t) => {
             client.release();
         }
     }
+});
+
+test("a transport failure does not reveal the account or log mail content", async t => {
+    const logs = [];
+    t.mock.method(console, "error", (...args) => logs.push(args));
+    const db = { query: async () => ({ rowCount: 1, rows: [{ email: alice.email }] }) };
+    const settings = { ...env, APP_ORIGIN: "https://app.example.test", SMTP_FROM: "help@example.test" };
+    const api = await startApi(t, db, settings, async () => { throw new Error("sensitive mail detail"); });
+    const result = await api.auth("forgot-password", { email: alice.email });
+    assert.equal(result.status, 202);
+    assert.ok(!JSON.stringify(result.data).includes("sensitive"));
+    assert.ok(JSON.stringify(logs) === JSON.stringify([["Password recovery delivery failed."]]));
 });
 
 test("the API grants no cross-origin access to file or other local clients", async t => {
@@ -464,7 +553,7 @@ test("auth endpoints share a per-IP limit and return JSON with a retry delay", a
     for (let i = 0; i < 15; i++) {
         assert.equal((await api.auth(i % 2 ? "register" : "login", {})).status, 400);
     }
-    for (const action of ["register", "login"]) {
+    for (const action of ["register", "login", "forgot-password", "reset-password"]) {
         const result = await api.auth(action, {});
         assert.equal(result.status, 429);
         assert.ok(result.data.error);
@@ -489,7 +578,7 @@ test("unexpected database errors never expose internal details", async (t) => {
             throw new Error("private detail");
         }
     });
-    const token = jwt.sign({ sub: "1" }, env.JWT_SECRET, { expiresIn: 60 });
+    const token = jwt.sign({ sub: "1", ver: 0 }, env.JWT_SECRET, { expiresIn: 60 });
     const result = await api.expensesFor(token)("GET");
     assert.equal(result.status, 500);
     assert.deepEqual(result.data, { error: "Internal server error" });
