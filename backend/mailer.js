@@ -24,25 +24,47 @@ function smtpTransport(env) {
     return message => transporter.sendMail(message);
 }
 
+function brevoTransport(env) {
+    const key = env.BREVO_API_KEY;
+    if (!key || !/^[!-~]+$/.test(key)) throw new Error("Invalid BREVO_API_KEY.");
+
+    return async ({ from, to, subject, text }) => {
+        const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.timeout(10000),
+            headers: { "api-key": key, "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+                sender: { email: from, name: "Expense Tracker" },
+                to: [{ email: to }], subject, textContent: text
+            })
+        });
+        // Don't log or propagate provider content, which can contain private details.
+        await response.body?.cancel();
+        if (!response.ok) throw new Error("Brevo delivery failed.");
+    };
+}
+
 module.exports = function createMailer(env, transport) {
     const production = env.NODE_ENV === "production";
     if (!production && !transport && !env.SMTP_HOST && !env.SMTP_USER && !env.SMTP_PASSWORD && !env.SMTP_FROM) {
         return null;
     }
+    const base = env.APP_ORIGIN || (production && env.RENDER === "true" && env.RENDER_EXTERNAL_URL);
     let origin;
     try {
-        origin = new URL(env.APP_ORIGIN);
+        origin = new URL(base);
     } catch {
         throw new Error("Invalid APP_ORIGIN.");
     }
     const local = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
-    if (origin.origin !== env.APP_ORIGIN || origin.origin.length > 512 ||
+    if (origin.origin !== base || origin.origin.length > 512 ||
         (origin.protocol !== "https:" && !(local && !production && origin.protocol === "http:"))) {
         throw new Error("Invalid APP_ORIGIN.");
     }
-    const from = normalizeEmail(env.SMTP_FROM);
-    if (!from) throw new Error("Invalid SMTP_FROM.");
-    const send = transport ?? smtpTransport(env);
+    const from = normalizeEmail(production ? env.BREVO_SENDER_EMAIL : env.SMTP_FROM);
+    if (!from) throw new Error("Invalid mail sender.");
+    const send = transport ?? (production ? brevoTransport(env) : smtpTransport(env));
     return (to, token) => send({
         from, to,
         subject: "Reset your Expense Tracker password",

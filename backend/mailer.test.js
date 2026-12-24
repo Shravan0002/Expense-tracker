@@ -5,12 +5,12 @@ const nodemailer = require("nodemailer");
 const createMailer = require("./mailer");
 
 const env = {
-    NODE_ENV: "production", APP_ORIGIN: "https://app.example.test", SMTP_HOST: "mail.example.test",
+    NODE_ENV: "development", APP_ORIGIN: "https://app.example.test", SMTP_HOST: "mail.example.test",
     SMTP_USER: "fixture", SMTP_PASSWORD: randomBytes(16).toString("hex"), SMTP_FROM: "help@example.test"
 };
 
-test("production requires a canonical HTTPS origin and complete SMTP configuration", () => {
-    for (const APP_ORIGIN of [undefined, "http://localhost", "https://example.test/path", "https://example.test?x",
+test("local mail requires a canonical origin and complete SMTP configuration", () => {
+    for (const APP_ORIGIN of [undefined, "http://remote.example.test", "https://example.test/path", "https://example.test?x",
         "https://example.test#bad", "https://user@example.test"]) {
         assert.throws(() => createMailer({ ...env, APP_ORIGIN }));
     }
@@ -45,4 +45,53 @@ test("Nodemailer uses verified implicit TLS and passes delivery failures to the 
     assert.equal(sendMail.mock.callCount(), 1);
     sendMail.mock.mockImplementation(async () => { throw new Error("SMTP rejected"); });
     await assert.rejects(send("user@example.test", token), /SMTP rejected/);
+});
+
+const production = {
+    NODE_ENV: "production", RENDER: "true", RENDER_EXTERNAL_URL: "https://demo.onrender.com",
+    BREVO_API_KEY: randomBytes(24).toString("hex"), BREVO_SENDER_EMAIL: "sender@example.test"
+};
+
+test("production fails closed on missing Brevo settings, even with SMTP credentials", () => {
+    for (const key of ["BREVO_API_KEY", "BREVO_SENDER_EMAIL", "RENDER_EXTERNAL_URL"]) {
+        assert.throws(() => createMailer({ ...env, ...production, APP_ORIGIN: undefined, [key]: "" }));
+    }
+    for (const APP_ORIGIN of ["http://localhost", "https://demo.example.test/path", "https://user@example.test"]) {
+        assert.throws(() => createMailer({ ...production, APP_ORIGIN }), /APP_ORIGIN/);
+    }
+    assert.throws(() => createMailer({ ...production, BREVO_API_KEY: "bad\nkey" }), /BREVO_API_KEY/);
+    assert.throws(() => createMailer({ ...production, BREVO_SENDER_EMAIL: "bad" }), /sender/);
+});
+
+test("Brevo sends a single plain-text reset link via HTTPS and rejects provider errors", async t => {
+    const token = randomBytes(32).toString("hex");
+    const to = "recipient@example.test";
+    const fetchMock = t.mock.method(global, "fetch", async (url, options) => {
+        assert.equal(url, "https://api.brevo.com/v3/smtp/email");
+        assert.equal(options.method, "POST");
+        assert.equal(options.redirect, "error");
+        assert.ok(options.signal instanceof AbortSignal);
+        assert.ok(options.headers["api-key"] === production.BREVO_API_KEY);
+        assert.equal(options.headers["Content-Type"], "application/json");
+        const mail = JSON.parse(options.body);
+        assert.deepEqual(mail.to, [{ email: to }]);
+        assert.equal(mail.sender.email, production.BREVO_SENDER_EMAIL);
+        assert.equal(mail.subject, "Reset your Expense Tracker password");
+        assert.ok(mail.textContent.includes(production.RENDER_EXTERNAL_URL + "/reset-password#token=" + token));
+        assert.ok(!options.body.includes(production.BREVO_API_KEY));
+        return Response.json({ messageId: "fixture" }, { status: 201 });
+    });
+    const send = createMailer(production);
+    await send(to, token);
+    assert.equal(fetchMock.mock.callCount(), 1);
+    fetchMock.mock.mockImplementation(async () => new Response("private provider detail", { status: 401 }));
+    await assert.rejects(send(to, token), { message: "Brevo delivery failed." });
+});
+
+test("an explicit custom production origin overrides the Render default", async () => {
+    const APP_ORIGIN = "https://expenses.example.test";
+    const send = createMailer({ ...production, APP_ORIGIN }, mail => {
+        assert.ok(mail.text.includes(APP_ORIGIN + "/reset-password#token="));
+    });
+    await send("recipient@example.test", randomBytes(32).toString("hex"));
 });

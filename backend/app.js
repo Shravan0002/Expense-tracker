@@ -16,7 +16,9 @@ function createApp(db, env = process.env, transport) {
     app.disable("x-powered-by");
 
     if (env.TRUST_PROXY && env.TRUST_PROXY !== "loopback") throw new Error("Invalid TRUST_PROXY.");
-    if (env.TRUST_PROXY === "loopback") app.set("trust proxy", "loopback");
+    // Trust only the nearest forwarded address at Render's ingress, never the full header.
+    if (production && env.RENDER === "true") app.set("trust proxy", 1);
+    else if (env.TRUST_PROXY === "loopback") app.set("trust proxy", "loopback");
     app.use((req, res, next) => {
         res.set({
             "Cache-Control": "no-store",

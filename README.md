@@ -11,7 +11,7 @@ Track personal spending in INR. Each account has its own ledger, monthly budgets
 
 The React 19 client uses Vite 8 and relative `/api` requests. In development Vite proxies them to Express 5. In production Express serves only the compiled assets and named navigation routes. There is no cross-origin API grant. [Auth context](frontend/src/context/AuthContext.jsx) holds the Bearer token in memory; refreshing signs you out. Logout cancels outstanding requests and discards the dashboard.
 
-[Express](backend/app.js) uses Node.js, pg, dotenv, bcrypt, jsonwebtoken, express-rate-limit and Nodemailer. [Authentication](backend/auth.js) verifies HS256, expiry, user ID and the current account version before protected handlers run. SQL binds values and scopes reads and mutations by the verified owner, never by a submitted ID. Unassigned legacy rows remain invisible. [PostgreSQL](backend/schema.sql) stores users, categories, expenses and budgets. [Reports](backend/monthly.js) compute totals in one query; money stays decimal text over HTTP and integer paise for client calculations.
+[Express](backend/app.js) uses Node.js, pg, dotenv, bcrypt, jsonwebtoken, express-rate-limit, Nodemailer (local) and the Brevo HTTPS API (production). [Authentication](backend/auth.js) verifies HS256, expiry, user ID and the current account version before protected handlers run. SQL binds values and scopes reads and mutations by the verified owner, never by a submitted ID. Unassigned legacy rows remain invisible. [PostgreSQL](backend/schema.sql) stores users, categories, expenses and budgets. [Reports](backend/monthly.js) compute totals in one query; money stays decimal text over HTTP and integer paise for client calculations.
 
 ## Local setup
 
@@ -40,14 +40,16 @@ Use the ignored backend environment file locally and runtime secrets in producti
 
 | Setting | Meaning |
 | --- | --- |
-| `NODE_ENV`, `PORT` | `development` (default) or `production`; loopback listener, default 3000. Vite and the supplied proxy expect 3000. |
+| `NODE_ENV`, `PORT` | `development` (default) or `production`. Local/Caddy: loopback port 3000. Render supplies `RENDER=true` and `PORT`; production listens on `0.0.0.0` there (default 10000). |
+| `DATABASE_URL` | Required on Render. A PostgreSQL URL takes priority over the separate fields and always uses verified TLS. Leave blank locally. |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | PostgreSQL connection fields. Port defaults to 5432. |
 | `DB_SSL` | `true` for verified TLS, required for remote production databases. Defaults to false on loopback, true elsewhere. Use a trusted CA, e.g. via `NODE_EXTRA_CA_CERTS` for a private CA. |
 | `JWT_SECRET`, `JWT_EXPIRES_IN` | 32 random bytes as 64 hex characters; duration defaults to `1h` (positive seconds or suffix s/m/h/d). Changing the secret invalidates all sessions. |
-| `APP_ORIGIN` | Canonical browser origin with no path, trailing slash, credentials, query or fragment. Use `http://127.0.0.1:5173` locally and HTTPS in production. Never derived from request headers. |
+| `APP_ORIGIN` | Canonical browser origin with no path, trailing slash, credentials, query or fragment. Use `http://127.0.0.1:5173` locally and HTTPS in production. Omit on Render to use its `RENDER_EXTERNAL_URL`. Never derived from request headers. |
 | `SMTP_HOST`, `SMTP_PORT` | SMTP DNS name and implicit TLS submission port (default 465). Requires a trusted certificate and TLS 1.2+. STARTTLS-only port 587 is not supported. |
-| `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Provider login, app password and verified bare sender address. Required in production. Leave all mail credentials and host blank locally to disable delivery; requests still get the generic response. |
-| `TRUST_PROXY` | Unset for direct access. Set to `loopback` only behind a trusted same-host proxy that overwrites forwarded IP headers. |
+| `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Local development only: provider login, app password and verified bare sender address. Leave all mail credentials and host blank locally to disable delivery; requests still get the generic response. |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` | Production only. Brevo API key (not an SMTP key) and verified bare sender address. No fallback to Gmail. |
+| `TRUST_PROXY` | Leave unset on Render (one trusted ingress hop) and for direct access. Set to `loopback` only behind a trusted same-host proxy that overwrites forwarded IP headers. |
 
 ### Gmail SMTP (local development)
 
@@ -63,7 +65,7 @@ Use the ignored backend environment file locally and runtime secrets in producti
    SMTP_FROM=<same full Gmail address>
    ```
 
-3. Restart `npm start`, run `npm --prefix frontend run dev` and open the configured origin. Request a link for an existing account with an inbox you control. Check the inbox and spam folder; the generic response alone does not verify delivery. Open the link on the development computer within 15 minutes. For production replace the local origin with the public HTTPS origin, without a trailing slash. [Gmail port 465](https://developers.google.com/workspace/gmail/imap/imap-smtp) uses implicit TLS; no extra TLS variable is needed.
+3. Restart `npm start`, run `npm --prefix frontend run dev` and open the configured origin. Request a link for an existing account with an inbox you control. Check the inbox and spam folder; the generic response alone does not verify delivery. Open the link on the development computer within 15 minutes. [Gmail port 465](https://developers.google.com/workspace/gmail/imap/imap-smtp) uses implicit TLS; no extra TLS variable is needed.
 
 ### Password recovery
 
@@ -71,7 +73,7 @@ The sign-in link opens `/forgot-password`. For valid email syntax, the API respo
 
 Reset checks the digest and deadline in the same update that clears them, replaces the bcrypt hash (cost 12) and increments the account version. Only one submission succeeds. Previous JWTs fail on their next protected request, including other tabs. A reset does not automatically sign the user in. Pre-Day 5 JWTs lack a version and require a new login.
 
-Delivery uses [Nodemailer](backend/mailer.js) with verified implicit TLS and no persistent queue. A 202 is not delivery confirmation. Failed sends log only a generic message; a crash can lose pending mail. Use the newest link, or request another after the rate window. Never log mail content, tokens, authorization headers, request bodies, SQL parameters or secrets.
+The [mailer](backend/mailer.js) uses Nodemailer with verified implicit TLS locally and Brevo's HTTPS API in production. There is no persistent queue. A 202 is not delivery confirmation. Failed sends log only a generic message; a crash can lose pending mail. Use the newest link, or request another after the rate window. Never log mail content, tokens, authorization headers, request bodies, SQL parameters or secrets.
 
 ## HTTP API
 
@@ -114,9 +116,63 @@ npm --prefix backend audit
 npm --prefix frontend audit
 ```
 
-## Deployment checklist
+## Deploy on Render Free with Neon and Brevo
 
-1. Use a single Node process behind a same-host HTTPS proxy. [Caddyfile](Caddyfile) expects `APP_DOMAIN` (hostname only), DNS pointing to that host, ports 80/443 for Caddy and loopback port 3000 for Express. Configure `TRUST_PROXY=loopback`, `NODE_ENV=production`, `APP_ORIGIN=https://your-hostname` and the database, JWT and SMTP settings above. Do not expose the Node port or serve the repository.
+Use one [Render web service](https://render.com/docs/web-services) for both React and Express. No separate site, Caddy, persistent disk or paid pre-deploy command is needed. [Free instances sleep after inactivity](https://render.com/docs/free), so the first request can take a minute. Review all three providers' free quotas before enabling overages.
+
+### 1. Initialize a new, empty Neon database
+
+1. Create a **Free** Neon project near the intended Render region. Select the intended branch and a **new empty database** in the Neon SQL Editor. Do not copy the local database, use an existing populated target or run the test suite against Neon.
+2. As the schema owner, check the target with the following query. All four table columns must be null. Stop if the database is not the intended empty one.
+
+   ```sql
+   SELECT current_database(), to_regclass('public.users'), to_regclass('public.categories'),
+          to_regclass('public.expenses'), to_regclass('public.budgets');
+   ```
+
+3. After reviewing and approving initialization, run one SQL Editor batch: start with `BEGIN; SET LOCAL search_path TO public; SET LOCAL lock_timeout = '5s';`, paste the entire [schema.sql](backend/schema.sql), then append `COMMIT;`. On failure roll back and inspect the target before retrying. Alternatively, supply the **direct** owner URL privately as `DATABASE_URL` to a one-off `npm run db:setup` process; do not run both methods. Setup is never part of build or startup.
+4. Check for five categories, zero users/expenses/budgets and the reset index. The second query must succeed without returning rows:
+
+   ```sql
+   SELECT (SELECT count(*) FROM public.categories) AS categories,
+          (SELECT count(*) FROM public.users) AS users,
+          (SELECT count(*) FROM public.expenses) AS expenses,
+          (SELECT count(*) FROM public.budgets) AS budgets,
+          to_regclass('public.users_reset_token_idx') AS reset_index;
+   SELECT token_version, reset_token_hash, reset_expires_at FROM public.users LIMIT 0;
+   ```
+
+5. Use a **non-owner login** for the app. For example, create a standard login named `expense_app` using a secure password prompt in your database client, then grant it access as the owner:
+
+   ```sql
+   GRANT USAGE ON SCHEMA public TO expense_app;
+   GRANT SELECT ON public.categories TO expense_app;
+   GRANT SELECT, INSERT, UPDATE ON public.users, public.budgets TO expense_app;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON public.expenses TO expense_app;
+   GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO expense_app;
+   ```
+
+   In **Connect**, select the same database, branch and app role, enable [connection pooling](https://neon.com/docs/connect/connection-pooling) and copy the PostgreSQL URL privately. Keep Neon's TLS parameters. [The driver configuration](backend/database-config.js) enforces CA and hostname checks, TLS 1.2 or newer and enables channel binding when offered. It extracts connection fields instead of letting [URL options override TLS](https://node-postgres.com/features/ssl). Never disable certificate verification.
+
+### 2. Configure transactional mail
+
+1. In Brevo Free, open **Settings → Senders, Domains, IPs → Senders → Add a sender**. [Verify the sender](https://help.brevo.com/hc/en-us/articles/208836149-Create-a-new-sender-From-name-and-From-email), authenticate its domain where required, and confirm transactional sending is enabled.
+2. Under **Settings → SMTP & API → API Keys & MCP**, [create a dedicated API key](https://help.brevo.com/hc/en-us/articles/40159485019794-Create-and-manage-your-API-keys). Save it directly in a secret manager. Disable reset-link rewriting/tracking and verify the fragment survives delivery. [Render Free blocks SMTP](https://render.com/docs/outbound-connections); production calls [Brevo over HTTPS](https://developers.brevo.com/reference/send-transac-email) with a ten-second timeout.
+
+### 3. Create the service only when ready to deploy
+
+1. Once the reviewed changes are available on your Git host, choose **New → Blueprint** in Render, connect the repository and branch, and select the root [render.yaml](render.yaml). Review the single **Free** Node service. Applying the Blueprint triggers its first deployment; automatic service deploys on subsequent commits are off.
+2. Enter the four prompted values **in Render**, not in source or frontend variables:
+   - `DATABASE_URL`: pooled Neon app-role URL.
+   - `JWT_SECRET`: a new independent 32-byte random secret encoded as 64 hex characters. Use a cryptographic password manager; do not reuse the local secret.
+   - `BREVO_API_KEY`: the private API key.
+   - `BREVO_SENDER_EMAIL`: the verified address, without display name.
+3. The Blueprint pins Node 24, sets `NODE_ENV=production`, builds from the repository root with `npm ci --prefix backend --omit=dev && npm ci --prefix frontend --include=dev && npm run build`, starts with `npm start` and checks `/`. Do not upload the local environment file, Gmail credentials or backup. Leave `PORT`, `RENDER`, `TRUST_PROXY` and `APP_ORIGIN` unset in the dashboard. For a custom domain only, override `APP_ORIGIN` with its exact HTTPS origin after certificate activation.
+4. Check the deployment logs for successful startup. Render startup requires the database URL and the server checks required columns over a certificate-verified connection before listening. Verify HTTPS, direct navigation to `/reset-password`, anonymous `GET /api/expenses` → 401 and per-client rate limiting. With approval, use a disposable account to verify incoming mail, the correct reset domain, password change, previous-session rejection and link reuse rejection. A 202 alone does not prove delivery.
+
+## Self-hosted deployment checklist
+
+1. Use a single Node process behind a same-host HTTPS proxy. [Caddyfile](Caddyfile) expects `APP_DOMAIN` (hostname only), DNS pointing to that host, ports 80/443 for Caddy and loopback port 3000 for Express. Configure `TRUST_PROXY=loopback`, `NODE_ENV=production`, `APP_ORIGIN=https://your-hostname` and the database, JWT and Brevo settings above. Leave `RENDER` unset for Caddy. Do not expose the Node port or serve the repository.
 2. In a clean build workspace install both lockfiles (include frontend dev dependencies), then run `npm run build`. Ship [the root entry](server.js), root manifest, backend runtime files and `frontend/dist/production` together. Install locked backend dependencies with `npm ci --omit=dev --prefix backend` on the target platform. Exclude private files, backups, tests, previews and screenshots.
 3. After backup and explicit approval, apply setup separately with a migration role during a quiet window. Use a least-privilege runtime role with the needed table and sequence access. Start with `npm start` under a process supervisor. Do not run Vite or the isolated preview in production. Missing required configuration, build entry or schema columns stops startup.
 4. Verify HTTPS, IP forwarding, protected 401s, signup/login, mail arrival, reset, revoked sessions and report access with disposable accounts before release. Monitor sanitized delivery errors. Rate limits are in memory and reset on restart; use shared limits before scaling out. A rollback to code that ignores JWT versions must rotate the signing secret to avoid reviving revoked tokens. Retain additive columns; destructive changes require separate review.
