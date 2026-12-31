@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const createMailer = require("./mailer");
 const express = require("express");
+const maintenance = require("./maintenance");
 const createAuth = require("./auth");
 const { validateId, validateExpense, validMonth } = require("./validation");
 const monthlyRoutes = require("./monthly");
@@ -33,6 +34,7 @@ function createApp(db, env = process.env, transport) {
         }
         next();
     });
+    app.use(maintenance(env));
 
     if (production) {
         const build = path.join(__dirname, "..", "frontend", "dist", "production");
@@ -40,7 +42,9 @@ function createApp(db, env = process.env, transport) {
         fs.accessSync(index, fs.constants.R_OK);
         app.use("/assets", express.static(path.join(build, "assets"), {
             index: false, redirect: false, dotfiles: "ignore",
-            setHeaders: res => res.set("Cache-Control", "public, max-age=31536000, immutable")
+            setHeaders(res) {
+                if (!res.locals.maintenanceOperator) res.set("Cache-Control", "public, max-age=31536000, immutable");
+            }
         }));
         // Explicit navigation routes: unknown API paths and private files stay JSON 404s.
         app.get(["/", "/index.html", "/forgot-password", "/reset-password"], (req, res) => res.sendFile(index));
