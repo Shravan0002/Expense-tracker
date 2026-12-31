@@ -39,7 +39,7 @@ SELECT c.relname, pg_get_userbyid(c.relowner) AS owner_role,
 SELECT token_version, reset_token_hash, reset_expires_at FROM public.users LIMIT 0;
 ```
 
-- **Quiesce v1** with an approved ingress block or service suspension and drain in-flight traffic. Ensure an old instance cannot resume serving during Render's rolling cutover. If no safe traffic gate is available, postpone. The schema is additive, so v1 SQL can still run, but v1 ignores verification, still issues sessions and sees custom expenses as Other. Never run mixed versions with live traffic.
+- **Quiesce v1** using the approved [maintenance gate](./MAINTENANCE.md) on both revisions. Deploy guarded v1 first, verify the new health path, lock the service and drain in-flight traffic before the final backup. Ensure an old instance cannot resume serving during Render's rolling cutover. If no safe traffic gate is available, postpone. The schema is additive, so v1 SQL can still run, but v1 ignores verification, still issues sessions and sees custom expenses as Other. Never run mixed versions with live traffic.
 - Recheck counts. Record the UTC restore point. Use PostgreSQL client tools compatible with the server and a protected service/password file outside source control with verified TLS (placeholders below). Back up to encrypted, access-restricted storage. Do not put credentials on the command line.
 
 ```sh
@@ -91,12 +91,12 @@ Expect true, false, true, false for the final query. If any check fails or times
 
 ## 4. Render release and smoke checks
 
-1. After separate commit/push/deploy approvals, confirm the intended SHA and manual deployment settings on the **existing** service. Retain the [Blueprint](./render.yaml) build and start commands, Node 24, production mode, pooled verified-TLS database connection, JWT settings, Brevo sender/API key and trusted HTTPS origin. No new environment variables. Verify that link tracking/rewriting is disabled; provider changes require approval.
-2. With public traffic still gated, deploy the reviewed commit via **Manual Deploy**. Ensure the old revision is drained before allowing any user requests. Check sanitized startup diagnostics and health at `/`. Test from a controlled path; if a suspended service would resume v1, keep traffic blocked independently.
+1. After separate commit/push/deploy approvals, confirm the intended SHA and manual deployment settings on the **existing** service. Retain the [Blueprint](./render.yaml) build and start commands, Node 24, production mode, pooled verified-TLS database connection, JWT settings, Brevo sender/API key and trusted HTTPS origin. Keep `MAINTENANCE_MODE=locked` and the operator key absent through cutover. Verify that link tracking/rewriting is disabled; provider changes require approval.
+2. With public traffic still gated, deploy the reviewed commit via **Manual Deploy**. Ensure the old revision is drained before allowing any user requests. Check sanitized startup diagnostics and health at `/healthz`. Confirm public 503s and no remaining v1 instances before switching to operator-only verification.
 3. Confirm HTTPS and direct navigation to `/verify-email`, `/resend-verification` and `/reset-password`; anonymous categories, expenses, reports and budgets must return 401. Check no-store, no-referrer, proxy rate limiting and private-file 404s.
 4. With explicit approval and controlled inboxes only, verify actual Brevo delivery and fragment preservation, no session before verification, resend rotation, single use, separate login, password recovery and old-session rejection. Use an authorized legacy test account for the two-proof transition; never take over a real user's account for testing.
 5. With approved smoke accounts check custom creation/selection, duplicate rejection, cross-account isolation, editing, rename across months, search, filters, monthly budget, charts, CSV, blocked in-use deletion and logout. Do not delete production rows as cleanup without approval.
-6. Open traffic only after checks pass. Monitor sanitized startup, 4xx/5xx and mail-failure counts. A 202 is not proof of delivery. Rate limits are in memory; there is no durable mail queue. Expired challenges cannot activate and can be replaced; review retention and approve any cleanup of expired rows separately.
+6. After checks and approval, remove both maintenance settings together and roll out the same verified build. Confirm normal traffic and anonymous API 401s. Monitor sanitized startup, 4xx/5xx and mail-failure counts. A 202 is not proof of delivery. Rate limits are in memory; there is no durable mail queue. Expired challenges cannot activate and can be replaced; review retention and approve any cleanup of expired rows separately.
 
 ## Rollback and recovery
 
