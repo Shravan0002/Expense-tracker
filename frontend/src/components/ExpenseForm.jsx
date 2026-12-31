@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { categories, expenseError, todayInIndia } from '../utils/expenses.js';
+import CategoryDialog from './CategoryDialog.jsx';
+import { expenseError, todayInIndia } from '../utils/expenses.js';
 import { ErrorMessage, Icon } from './Shared.jsx';
 
 function blankExpense(month) {
   const today = todayInIndia();
-  return { description: '', amount: '', category: categories[0], date: month === today.slice(0, 7) ? today : month + '-01' };
+  return { description: '', amount: '', category: 'Food', date: month === today.slice(0, 7) ? today : month + '-01' };
 }
 
-export default function ExpenseForm({ editing, month, save, pending, cancel, error, notice }) {
+export default function ExpenseForm({ categories, saveCategory, editing, month, save, pending, cancel, error, notice }) {
+  const [dialog, setDialog] = useState('');
   const description = useRef(null);
   const [fields, setFields] = useState(() => blankExpense(month));
   const [problem, setProblem] = useState('');
@@ -18,15 +20,25 @@ export default function ExpenseForm({ editing, month, save, pending, cancel, err
     if (editing) description.current.focus();
   }, [editing, month]);
 
+  async function updateCategory(item, name) {
+    const result = await saveCategory(item, name);
+    if (!item || fields.category === item.name) {
+      setFields(current => ({ ...current, category: result.name ?? 'Food' }));
+    }
+    setProblem('');
+    setDialog('');
+  }
+
   function change(event) {
     const { name, value } = event.target;
+    if (name === 'category' && !value) return setDialog('create');
     setFields({ ...fields, [name]: value });
     setProblem('');
   }
 
   async function submit(event) {
     event.preventDefault();
-    const message = expenseError(fields);
+    const message = expenseError(fields, categories.map(item => item.name));
     setProblem(message);
     if (message || pending) return;
     const saved = await save({ ...fields, description: fields.description.trim() });
@@ -50,11 +62,16 @@ export default function ExpenseForm({ editing, month, save, pending, cancel, err
             required disabled={!!pending} />
         </label>
       </div>
-      <label>Category
-        <select name="category" value={fields.category} onChange={change} disabled={!!pending}>
-          {categories.map(name => <option key={name}>{name}</option>)}
+      <div>
+        <div className="category-heading">
+          <label htmlFor="expense-category">Category</label>
+          <button type="button" className="link" disabled={!!pending} onClick={() => setDialog('manage')}>Manage categories</button>
+        </div>
+        <select id="expense-category" name="category" value={fields.category} onChange={change} disabled={!!pending}>
+          {categories.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+          <option value="">+ Create custom category</option>
         </select>
-      </label>
+      </div>
       <ErrorMessage message={problem || error} />
       <button className="primary" disabled={!!pending}>
         <Icon name={editing ? 'edit' : 'plus'} />
@@ -62,6 +79,8 @@ export default function ExpenseForm({ editing, month, save, pending, cancel, err
       </button>
       {editing && <button className="link" type="button" disabled={!!pending} onClick={cancel}>Cancel edit</button>}
     </form>
+    {dialog && <CategoryDialog initial={dialog} items={categories.filter(item => !item.isDefault)}
+      save={updateCategory} close={() => setDialog('')} />}
     <div className="status" role="status">{pending === 'edit' ? 'Loading expense…' : notice}</div>
   </section>;
 }

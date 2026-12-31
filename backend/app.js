@@ -4,10 +4,11 @@ const createMailer = require("./mailer");
 const express = require("express");
 const createAuth = require("./auth");
 const { validateId, validateExpense, validMonth } = require("./validation");
+const categoryRoutes = require("./categories");
 const monthlyRoutes = require("./monthly");
 
 // Return a calendar date rather than converting local midnight to a UTC timestamp.
-const fields = "id, description, amount, category, to_char(date, 'YYYY-MM-DD') AS date";
+const fields = "id, description, amount, coalesce(custom_category, category) AS category, to_char(date, 'YYYY-MM-DD') AS date";
 
 function createApp(db, env = process.env, transport) {
     const app = express();
@@ -43,7 +44,7 @@ function createApp(db, env = process.env, transport) {
             setHeaders: res => res.set("Cache-Control", "public, max-age=31536000, immutable")
         }));
         // Explicit navigation routes: unknown API paths and private files stay JSON 404s.
-        app.get(["/", "/index.html", "/forgot-password", "/reset-password"], (req, res) => res.sendFile(index));
+        app.get(["/", "/index.html", "/forgot-password", "/reset-password", "/verify-email", "/resend-verification"], (req, res) => res.sendFile(index));
     } else {
         for (const file of ["index.html", "style.css", "script.js"]) {
             app.get("/" + file, (req, res) => res.sendFile(path.join(__dirname, "..", file)));
@@ -56,7 +57,8 @@ function createApp(db, env = process.env, transport) {
     const json = express.json({ limit: "16kb", inflate: false });
     app.use("/api/auth", auth.limit, json, auth.router);
     // Authenticate before parsing bodies, months or IDs.
-    app.use(["/api/expenses", "/api/budgets", "/api/reports"], auth.authenticate, json);
+    app.use(["/api/expenses", "/api/budgets", "/api/reports", "/api/categories"], auth.authenticate, json);
+    app.use("/api/categories", categoryRoutes(db));
     app.use("/api", monthlyRoutes(db));
     app.param("id", validateId);
 
@@ -83,23 +85,34 @@ function createApp(db, env = process.env, transport) {
         res.json(result.rows[0]);
     });
 
-    app.post("/api/expenses", validateExpense, async (req, res) => {
+    // Resolve only the caller's labels. Both foreign keys recheck the selection
+    // when writing, even if a concurrent rename or delete wins the race.
+    async function resolveCategory(req, res, next) {
+        const result = await db.query(
+            "SELECT name FROM custom_categories WHERE user_id = $1 AND name = $2",
+            [req.userId, req.expense.category]
+        );
+        req.customCategory = result.rows[0]?.name ?? null;
+        next();
+    }
+
+    app.post("/api/expenses", validateExpense, resolveCategory, async (req, res) => {
         const { description, amount, category, date } = req.expense;
         const result = await db.query(
-            `INSERT INTO expenses (description, amount, category, date, user_id)
-             VALUES ($1, $2, $3, $4, $5) RETURNING ${fields}`,
-            [description, amount, category, date, req.userId]
+            `INSERT INTO expenses (description, amount, category, date, user_id, custom_category)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${fields}`,
+            [description, amount, req.customCategory ? "Other" : category, date, req.userId, req.customCategory]
         );
         const expense = result.rows[0];
         res.location(`/api/expenses/${expense.id}`).status(201).json(expense);
     });
 
-    app.put("/api/expenses/:id", validateExpense, async (req, res) => {
+    app.put("/api/expenses/:id", validateExpense, resolveCategory, async (req, res) => {
         const { description, amount, category, date } = req.expense;
         const result = await db.query(
-            `UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4
+            `UPDATE expenses SET description = $1, amount = $2, category = $3, date = $4, custom_category = $7
              WHERE id = $5 AND user_id = $6 RETURNING ${fields}`,
-            [description, amount, category, date, req.params.id, req.userId]
+            [description, amount, req.customCategory ? "Other" : category, date, req.params.id, req.userId, req.customCategory]
         );
         if (!result.rowCount) return res.status(404).json({ error: "Expense not found" });
         res.json(result.rows[0]);
@@ -130,7 +143,7 @@ function handleError(error, req, res, next) {
     if (error.status === 400) {
         return res.status(400).json({ error: "Malformed request or JSON body." });
     }
-    if (error.code === "23503" && error.constraint === "expenses_category_fk") {
+    if (error.code === "23503" && ["expenses_category_fk", "expenses_custom_category_fk"].includes(error.constraint)) {
         return res.status(400).json({ error: "Unknown category." });
     }
     console.error("Request failed.");

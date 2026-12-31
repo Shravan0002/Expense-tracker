@@ -1,6 +1,9 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
+const { setTimeout: delay } = require("node:timers/promises");
+const { Pool } = require("pg");
+const databaseConfig = require("./database-config");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
 const { gzipSync } = require("node:zlib");
 const fs = require("node:fs");
@@ -55,10 +58,115 @@ function checkSession(response, status, email) {
     return response.data;
 }
 
+// A second session cannot see the main suite's uncommitted schema. Publish only
+// these synthetic fixtures in a unique schema, then remove that schema in finally.
+async function verificationRace(t, resendFirst) {
+    const schema = "test_race_" + randomUUID().replaceAll("-", "");
+    const verifier = await pool.connect();
+    const requests = new Pool({
+        ...databaseConfig(process.env), max: 1, options: "-c search_path=" + schema,
+        statement_timeout: 15000
+    });
+    let created = false;
+    try {
+        await verifier.query("BEGIN");
+        await verifier.query(`CREATE SCHEMA ${schema}`);
+        await verifier.query(`SET LOCAL search_path TO ${schema}`);
+        await verifier.query(fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8"));
+        await verifier.query("COMMIT");
+        created = true;
+        const { rows: [session] } = await requests.query("SELECT current_schema() AS name, pg_backend_pid() AS pid");
+        assert.equal(session.name, schema);
+        assert.notEqual(session.pid, verifier.processID);
+
+        const settings = { ...env, APP_ORIGIN: "https://app.example.test", SMTP_FROM: "help@example.test" };
+        const messages = [];
+        const mailer = async message => { messages.push(message); };
+        const peer = await startApi(t, requests, settings, mailer);
+        const held = await startApi(t, verifier, settings, mailer);
+
+        async function waitUntil(condition, reason) {
+            const deadline = Date.now() + 10000;
+            while (!await condition()) {
+                assert.ok(Date.now() < deadline, reason);
+                await delay(10);
+            }
+        }
+        function waitForBlockedPeer() {
+            return waitUntil(async () => (await verifier.query(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS waiting", [session.pid]
+            )).rows[0].waiting, "The competing request never waited on the first transaction");
+        }
+        function takeToken() {
+            assert.equal(messages.length, 1);
+            const link = new URL(messages.pop().text.split("\n\n")[1]);
+            return new URLSearchParams(link.hash.slice(1)).get("token");
+        }
+
+        for (const legacy of [false, true]) {
+            const email = legacy ? "legacy@example.test" : "new@example.test";
+            const currentPassword = legacy ? randomUUID() : undefined;
+            if (legacy) {
+                await requests.query("INSERT INTO users (email, password_hash) VALUES ($1, $2)",
+                    [email, await bcrypt.hash(currentPassword, 12)]);
+            }
+            const issued = once(requests, "release", { signal: AbortSignal.timeout(15000) });
+            assert.equal((await peer.auth("register", { email })).status, 202);
+            const [issueError] = await issued;
+            assert.ok(!issueError);
+            await new Promise(setImmediate); // Allow the post-commit mail callback to run.
+            const token = takeToken();
+            const password = randomUUID();
+
+            // Hold the first write open and confirm the other session actually
+            // waits. The generic 202 is sent before the challenge write starts.
+            await verifier.query("BEGIN");
+            await verifier.query(`SET LOCAL search_path TO ${schema}`);
+            if (resendFirst) {
+                // The injected client joins our open test transaction. Its mock
+                // mail callback signals the rotation is written but uncommitted.
+                assert.equal((await held.auth("resend-verification", { email })).status, 202);
+                await waitUntil(() => messages.length > 0, "Resend did not rotate the link");
+                const replacement = takeToken();
+                const stale = peer.auth("verify-email", { token, password: randomUUID(), currentPassword });
+                await waitForBlockedPeer();
+                await verifier.query("COMMIT");
+                assert.equal((await stale).status, 400);
+                assert.equal((await peer.auth("verify-email", {
+                    token: replacement, password, currentPassword
+                })).status, 200);
+            } else {
+                assert.equal((await held.auth("verify-email", { token, password, currentPassword })).status, 200);
+                const finished = once(requests, "release", { signal: AbortSignal.timeout(15000) });
+                assert.equal((await peer.auth("resend-verification", { email })).status, 202);
+                await waitForBlockedPeer();
+                await verifier.query("COMMIT");
+                const [error] = await finished;
+                assert.ok(!error);
+            }
+            assert.equal((await requests.query("SELECT 1 FROM email_verifications WHERE email = $1", [email])).rowCount, 0);
+            assert.equal(messages.length, 0);
+            assert.equal((await peer.auth("login", { email, password })).status, 200);
+        }
+    } finally {
+        try {
+            await verifier.query("ROLLBACK");
+            await requests.end();
+            if (created) await verifier.query(`DROP SCHEMA ${schema} CASCADE`);
+        } finally {
+            verifier.release(true);
+        }
+    }
+}
+
 test("expense API with PostgreSQL", async (t) => {
     t.after(() => pool.end());
     assert.ok(["localhost", "127.0.0.1", "::1"].includes(pool.options.host) &&
-        process.env.NODE_ENV !== "production", "Use a local development database for tests.");
+        !process.env.DATABASE_URL && process.env.NODE_ENV !== "production", "Use a local development database for tests.");
+    await t.test("activation blocks a concurrent resend from recreating new or legacy challenges",
+        t => verificationRace(t, false));
+    await t.test("a concurrent resend invalidates in-flight new and legacy proofs before activation",
+        t => verificationRace(t, true));
     const client = await pool.connect();
     try {
         // Every query, including DELETE, uses this connection and a brand-new schema.
@@ -68,11 +176,26 @@ test("expense API with PostgreSQL", async (t) => {
         await client.query(`SET LOCAL search_path TO ${schema}`);
         assert.equal((await client.query("SELECT current_schema() AS name")).rows[0].name, schema);
         const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
-        await client.query(sql);
+        // Exercise the upgrade path with populated v1 tables before reapplying the full schema.
+        const migration = sql.indexOf("-- v1.1 migration.");
+        assert.ok(migration > 0);
+        await client.query(sql.slice(0, migration));
+        const oldPassword = randomUUID();
+        const oldReset = randomBytes(32).toString("hex");
+        const oldEmail = "previous@example.test";
+        const oldId = (await client.query(
+            `INSERT INTO users (email, password_hash, reset_token_hash, reset_expires_at)
+             VALUES ($1, $2, $3, clock_timestamp() + interval '15 minutes') RETURNING id`,
+            [oldEmail, await bcrypt.hash(oldPassword, 12), createHash("sha256").update(oldReset).digest("hex")]
+        )).rows[0].id;
+        await client.query(`INSERT INTO expenses (description, amount, category, date, user_id)
+            VALUES ('History', 1, 'Food', '2020-01-01', $1)`, [oldId]);
+        await client.query(sql.slice(migration));
         // HTTP requests can overlap, but pg requires serial queries on the one
         // connection holding this uncommitted schema. Production uses a pool.
         let tail = Promise.resolve();
         const db = {
+            getTransactionStatus: () => client.getTransactionStatus(),
             query(...args) {
                 const result = tail.then(() => client.query(...args));
                 tail = result.catch(() => {});
@@ -87,25 +210,158 @@ test("expense API with PostgreSQL", async (t) => {
         )).rows[0];
         let first, second;
 
-        await t.test("register normalizes email, stores a cost-12 hash and issues a one-hour token", async () => {
-            const response = await api.auth("register", { ...alice, email: "  Alice@EXAMPLE.test " });
-            first = checkSession(response, 201, alice.email);
-            const result = await client.query("SELECT password_hash FROM users WHERE id = $1", [first.user.id]);
-            const hash = result.rows[0].password_hash;
-            assert.ok(hash !== alice.password);
+        const settings = { ...env, APP_ORIGIN: "https://app.example.test", SMTP_FROM: "help@example.test" };
+        async function inbox(t) {
+            const messages = [];
+            const mailApi = await startApi(t, db, settings, async mail => { messages.push(mail); });
+            async function issue(email, action = "register") {
+                const result = await mailApi.auth(action, { email });
+                assert.equal(result.status, 202);
+                assert.deepEqual(Object.keys(result.data), ["message"]);
+                // The 202 precedes both the lock and the challenge write.
+                let pending;
+                do {
+                    pending = tail;
+                    await pending;
+                } while (pending !== tail);
+                return result.data.message;
+            }
+            function link(index = messages.length - 1) {
+                const message = messages[index];
+                assert.ok(message.text.includes("30 minutes") && message.text.includes("ignore"));
+                const url = new URL(message.text.split("\n\n")[1]);
+                assert.ok(url.origin === settings.APP_ORIGIN && url.pathname === "/verify-email" && !url.search);
+                return new URLSearchParams(url.hash.slice(1));
+            }
+            return { issue, messages, link, auth: mailApi.auth };
+        }
+
+        await t.test("email-only signup grants no access; only the mailbox holder chooses the credential", async t => {
+            const mail = await inbox(t);
+            const generic = await mail.issue(" Alice@EXAMPLE.test ");
+            assert.equal(mail.messages[0].to, alice.email);
+            assert.equal(mail.link().has("existing"), false);
+            const token = mail.link().get("token");
+            const row = (await client.query(
+                "SELECT token_hash, extract(epoch FROM expires_at - clock_timestamp()) AS ttl FROM email_verifications WHERE email = $1",
+                [alice.email])).rows[0];
+            assert.ok(row.token_hash === createHash("sha256").update(token).digest("hex"));
+            assert.ok(row.ttl > 1790 && row.ttl <= 1800);
+            assert.equal((await client.query("SELECT 1 FROM users WHERE email = $1", [alice.email])).rowCount, 0);
+            assert.equal((await mail.auth("login", alice)).status, 401);
+            assert.equal((await mail.auth("forgot-password", { email: alice.email })).status, 202);
+            await tail;
+            assert.equal(mail.messages.length, 1);
+            assert.equal((await mail.auth("verify-email", { token })).status, 400);
+            const verify = () => mail.auth("verify-email", { token, password: alice.password });
+            const results = await Promise.all([verify(), verify()]);
+            assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+            assert.ok(results.every(r => !r.data.token));
+            assert.equal((await verify()).status, 400);
+            first = checkSession(await mail.auth("login", alice), 200, alice.email);
+            const hash = (await client.query("SELECT password_hash FROM users WHERE id = $1", [first.user.id])).rows[0].password_hash;
             assert.equal(bcrypt.getRounds(hash), 12);
             assert.ok(await bcrypt.compare(alice.password, hash));
+            assert.equal(await mail.issue(alice.email), generic);
+            assert.equal(await mail.issue(alice.email, "resend-verification"), generic);
+            assert.equal(mail.messages.length, 1);
         });
 
-        await t.test("concurrent equivalent signups create one account; 72 UTF-8 bytes are accepted", async () => {
-            const responses = await Promise.all([
-                api.auth("register", bob),
-                api.auth("register", { ...bob, email: " BOB@example.test " })
-            ]);
-            assert.deepEqual(responses.map(r => r.status).sort(), [201, 409]);
-            second = checkSession(responses.find(r => r.status === 201), 201, bob.email);
-            assert.deepEqual(responses.find(r => r.status === 409).data, { error: "Email already registered." });
+        await t.test("an unsolicited signup password cannot become the account password", async t => {
+            const mail = await inbox(t);
+            const attacker = { email: "unsolicited@example.test", password: randomUUID() };
+            assert.equal((await mail.auth("register", attacker)).status, 202);
+            await tail;
+            assert.equal((await mail.auth("login", attacker)).status, 401);
+            const owner = { email: attacker.email, password: randomUUID() };
+            assert.equal((await mail.auth("verify-email", { token: mail.link().get("token"), password: owner.password })).status, 200);
+            assert.equal((await mail.auth("login", attacker)).status, 401);
+            assert.equal((await mail.auth("login", owner)).status, 200);
+        });
+
+        await t.test("concurrent signups do not reserve an address or invalidate the first link; resend rotates and throttles", async t => {
+            const mail = await inbox(t);
+            const alternate = " BOB@example.test ";
+            await Promise.all([mail.issue(bob.email), mail.issue(alternate)]);
+            assert.equal(mail.messages.length, 1);
+            const original = mail.link().get("token");
+            const verify = token => mail.auth("verify-email", { token, password: bob.password });
+            await mail.issue(bob.email, "resend-verification");
+            assert.equal(mail.messages.length, 2);
+            await mail.issue(alternate, "resend-verification");
+            assert.equal(mail.messages.length, 2);
+            for (const bad of [original, "bad", randomBytes(32).toString("hex")]) {
+                assert.equal((await verify(bad)).status, 400);
+            }
+            assert.equal((await verify(mail.link().get("token"))).status, 200);
+            second = checkSession(await mail.auth("login", bob), 200, bob.email);
             assert.equal((await client.query("SELECT id FROM users WHERE email = $1", [bob.email])).rowCount, 1);
+        });
+
+        await t.test("link previews never activate accounts and per-address attempts are limited independently of IP", async t => {
+            const mail = await inbox(t);
+            const body = { ...alice, email: "limit@example.test" };
+            await mail.issue(body.email);
+            const token = mail.link().get("token");
+            assert.equal((await api.send("GET", "/auth/verify-email")).status, 404);
+            assert.equal((await client.query("SELECT 1 FROM users WHERE email = $1", [body.email])).rowCount, 0);
+            // Exercise the valid-token limiter without spending a bcrypt round on every attempt.
+            const fakeDb = { query: async () => ({ rowCount: 1, rows: [{ email: body.email, user_id: 123 }] }) };
+            const limited = await startApi(t, fakeDb);
+            for (let attempt = 0; attempt < 9; attempt++) {
+                const response = await limited.auth("verify-email", { token, password: body.password });
+                assert.equal(response.status, attempt < 8 ? 400 : 429);
+            }
+            assert.equal((await mail.auth("verify-email", { token, password: body.password })).status, 200);
+        });
+
+        await t.test("an expired verification cannot activate but registration can be restarted", async t => {
+            const mail = await inbox(t);
+            const body = { ...alice, email: "expire@example.test" };
+            await mail.issue(body.email);
+            await client.query("UPDATE email_verifications SET expires_at = clock_timestamp() WHERE email = $1", [body.email]);
+            assert.equal((await mail.auth("verify-email", { ...body, token: mail.link().get("token") })).status, 400);
+            await mail.issue(body.email);
+            assert.equal(mail.messages.length, 2);
+            assert.equal((await mail.auth("verify-email", { ...body, token: mail.link().get("token") })).status, 200);
+        });
+
+        await t.test("existing accounts require both proofs, revoke old sessions and reset links, and retain history", async t => {
+            const mail = await inbox(t);
+            const old = { email: oldEmail, password: oldPassword };
+            const changed = { email: oldEmail, password: randomUUID() };
+            const prior = jwt.sign({ sub: String(oldId), ver: 0 }, env.JWT_SECRET, { expiresIn: 600 });
+            const denied = async () => {
+                for (const path of ["/expenses", "/categories", "/reports/2020-01", "/budgets/2020-01"]) {
+                    assert.equal((await api.send("GET", path, undefined, "Bearer " + prior)).status, 401);
+                }
+                assert.equal((await mail.auth("reset-password", { ...changed, token: oldReset })).status, 400);
+            };
+            await denied();
+            assert.equal((await mail.auth("login", old)).status, 403);
+            assert.equal((await mail.auth("forgot-password", old)).status, 202);
+            await tail;
+            assert.equal(mail.messages.length, 0);
+            await mail.issue(oldEmail);
+            assert.equal(mail.link().get("existing"), "1");
+            const verify = currentPassword => mail.auth("verify-email", {
+                token: mail.link().get("token"), currentPassword, password: changed.password
+            });
+            assert.equal((await verify()).status, 400);
+            await mail.issue(oldEmail, "resend-verification");
+            assert.equal(mail.messages.length, 2);
+            assert.equal(mail.link().get("existing"), "1");
+            assert.equal((await verify(randomUUID())).status, 400);
+            assert.equal((await mail.auth("verify-email", {
+                token: mail.link().get("token"), currentPassword: oldPassword, password: oldPassword
+            })).status, 400);
+            assert.equal((await verify(oldPassword)).status, 200);
+            await denied();
+            assert.equal((await mail.auth("login", old)).status, 401);
+            const session = await mail.auth("login", changed);
+            assert.equal(session.status, 200);
+            assert.equal(session.data.user.id, oldId);
+            assert.equal((await api.expensesFor(session.data.token)("GET")).data[0].description, "History");
         });
 
         await t.test("login normalizes email and gives identical errors for unknown users and wrong passwords", async () => {
@@ -128,22 +384,36 @@ test("expense API with PostgreSQL", async (t) => {
             assert.equal(claims.exp - claims.iat, 300);
         });
 
-        await t.test("both auth routes reject invalid email, password and content type", async t => {
+        await t.test("registration and login reject invalid email and content type", async t => {
             for (const action of ["register", "login"]) {
                 const validationApi = await startApi(t, client);
-                for (const changes of [
-                    { email: null }, { email: "a@@b.test" }, { email: "no-at" }, { email: "a@-b.test" },
-                    { email: "a..b@example.test" }, { email: "a".repeat(65) + "@example.test" },
-                    { email: "a@" + "a.".repeat(126) + "test" }, { password: null },
-                    { password: "1234567" }, { password: "😀".repeat(7) },
-                    { password: "a".repeat(73) }, { password: bob.password + "a" }
+                for (const email of [
+                    undefined, null, "a@@b.test", "no-at", "a@-b.test", "a..b@example.test",
+                    "a".repeat(65) + "@example.test", "a@" + "a.".repeat(126) + "test"
                 ]) {
-                    const result = await validationApi.auth(action, { ...alice, ...changes });
+                    const result = await validationApi.auth(action, action === "register" ? { email } : { ...alice, email });
                     assert.equal(result.status, 400);
-                    assert.ok(result.data.error);
+                    assert.match(result.data.error, /valid email/);
                 }
                 assert.equal((await validationApi.send("POST", "/auth/" + action, "hello", undefined, "text/plain")).status, 415);
             }
+        });
+
+        await t.test("verification and login enforce password bounds without consuming a valid link", async t => {
+            const mail = await inbox(t);
+            const email = "bounds@example.test";
+            await mail.issue(email);
+            const token = mail.link().get("token");
+            for (const password of [undefined, null, "1234567", "😀".repeat(7), "a".repeat(73), bob.password + "a"]) {
+                for (const result of [
+                    await mail.auth("verify-email", { token, password }),
+                    await mail.auth("login", { email, password })
+                ]) {
+                    assert.equal(result.status, 400);
+                    assert.match(result.data.error, /Password must/);
+                }
+            }
+            assert.equal((await mail.auth("verify-email", { token, password: bob.password })).status, 200);
         });
 
         const request = api.expensesFor(first.token);
@@ -285,6 +555,88 @@ test("expense API with PostgreSQL", async (t) => {
         const monthly = (method, path, body, token = first.token, type) =>
             api.send(method, path, body, "Bearer " + token, type);
         const budget = "/budgets/2024-02";
+
+        await t.test("custom categories are owner-only, authenticated and unique across the shared catalog", async t => {
+            await client.query("SAVEPOINT categories");
+            const path = "/categories";
+            for (const method of ["GET", "POST", "PUT", "DELETE"]) {
+                assert.equal((await api.send(method, path + (["PUT","DELETE"].includes(method) ? "/1" : ""))).status, 401);
+            }
+            const defaults = (await monthly("GET", path)).data;
+            assert.deepEqual(defaults.map(c => c.name), ["Food", "Travel", "Shopping", "Bills", "Other"]);
+            assert.ok(defaults.every(c => c.isDefault && c.id === null));
+            for (const method of ["PUT", "DELETE"]) {
+                assert.equal((await monthly(method, path + "/Food", { name: "Renamed" })).status, 404);
+            }
+            for (const name of [null, [], "", "   ", "a".repeat(51), "a\0b", "a\nb", "\ud800"]) {
+                assert.equal((await monthly("POST", path, { name })).status, 400);
+            }
+            assert.equal((await monthly("POST", path, { name: " fOoD " })).status, 409);
+            const add = name => monthly("POST", path, { name, user_id: second.user.id });
+            const results = await Promise.all([add(" Gym "), add("gYm")]);
+            assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+            const created = results.find(r => r.status === 201).data;
+            assert.ok(!created.isDefault && created.name.toLowerCase() === "gym");
+            const fresh = await startApi(t, db);
+            const login = await fresh.auth("login", alice);
+            const saved = await fresh.send("GET", path, undefined, "Bearer " + login.data.token);
+            assert.deepEqual(saved.data, [...defaults, created]);
+            assert.deepEqual((await monthly("GET", path, undefined, second.token)).data, defaults);
+            for (const method of ["PUT", "DELETE"]) {
+                assert.equal((await monthly(method, path + "/" + created.id, { name: "Hack" }, second.token)).status, 404);
+            }
+            assert.equal((await monthly("POST", path, { name: "GYM" }, second.token)).status, 201);
+            const another = await add("😀".repeat(50));
+            assert.equal(another.status, 201);
+            await client.query("SAVEPOINT duplicate_rename");
+            assert.equal((await monthly("PUT", path + "/" + another.data.id, { name: "GYM" })).status, 409);
+            await client.query("ROLLBACK TO SAVEPOINT duplicate_rename");
+            assert.equal((await monthly("PUT", path + "/" + created.id, { name: "Other" })).status, 409);
+            await client.query("ROLLBACK TO SAVEPOINT categories");
+        });
+
+        await t.test("custom expense assignments, rename, monthly reports and restricted deletion stay consistent", async () => {
+            await client.query("SAVEPOINT category_edits");
+            const { data } = await monthly("POST", "/categories", { name: "Health" });
+            const path = "/categories/" + data.id;
+            const custom = { ...expense, category: "Health" };
+            const peer = await other("POST", "", expense);
+            for (const [method, url] of [["POST", ""], ["PUT", "/" + peer.data.id]]) {
+                await client.query("SAVEPOINT forbidden_label");
+                assert.equal((await other(method, url, custom)).status, 400);
+                await client.query("ROLLBACK TO SAVEPOINT forbidden_label");
+            }
+            await client.query("SAVEPOINT owner_fk");
+            await assert.rejects(client.query(
+                "UPDATE expenses SET category = 'Other', custom_category = $1 WHERE id = $2 AND user_id = $3",
+                [custom.category, peer.data.id, second.user.id]
+            ), { code: "23503", constraint: "expenses_custom_category_fk" });
+            await client.query("ROLLBACK TO SAVEPOINT owner_fk");
+            assert.equal((await monthly("POST", "/categories", { name: "Health" }, second.token)).status, 201);
+            assert.equal((await other("PUT", "/" + peer.data.id, custom)).status, 200);
+            const created = await request("POST", "", custom);
+            assert.equal(created.status, 201);
+            assert.equal(created.data.category, "Health");
+            const item = "/" + created.data.id;
+            assert.equal((await request("PUT", item, expense)).data.category, "Food");
+            assert.equal((await request("PUT", item, custom)).data.category, "Health");
+            await client.query(sql);
+            assert.equal((await monthly("PUT", path, { name: " Wellness " })).data.name, "Wellness");
+            assert.equal((await request("GET", item)).data.category, "Wellness");
+            assert.equal((await other("GET", "/" + peer.data.id)).data.category, "Health");
+            const report = (await monthly("GET", "/reports/2024-02")).data;
+            assert.deepEqual(report.categories, [{ category: "Wellness", amount: "12.50" }]);
+            assert.equal(report.expenses[0].category, "Wellness");
+            await client.query("SAVEPOINT in_use");
+            const blocked = await monthly("DELETE", path);
+            assert.equal(blocked.status, 409);
+            assert.match(blocked.data.error, /Move all expenses/);
+            await client.query("ROLLBACK TO SAVEPOINT in_use");
+            assert.equal((await request("PUT", item, expense)).status, 200);
+            assert.equal((await monthly("DELETE", path)).status, 200);
+            assert.equal((await monthly("GET", "/categories")).data.length, 5);
+            await client.query("ROLLBACK TO SAVEPOINT category_edits");
+        });
 
         await t.test("monthly reads and writes authenticate first and validate calendar months", async () => {
             for (const path of [budget, "/reports/2024-02", "/expenses?month=2024-02"]) {
@@ -531,7 +883,8 @@ test("a transport failure does not reveal the account or log mail content", asyn
     const result = await api.auth("forgot-password", { email: alice.email });
     assert.equal(result.status, 202);
     assert.ok(!JSON.stringify(result.data).includes("sensitive"));
-    assert.ok(JSON.stringify(logs) === JSON.stringify([["Password recovery delivery failed."]]));
+    assert.equal((await api.auth("register", { email: alice.email })).status, 202);
+    assert.deepEqual(logs, [["Password recovery delivery failed."], ["Verification delivery failed."]]);
 });
 
 test("the API grants no cross-origin access to file or other local clients", async t => {
@@ -553,7 +906,7 @@ test("auth endpoints share a per-IP limit and return JSON with a retry delay", a
     for (let i = 0; i < 15; i++) {
         assert.equal((await api.auth(i % 2 ? "register" : "login", {})).status, 400);
     }
-    for (const action of ["register", "login", "forgot-password", "reset-password"]) {
+    for (const action of ["register", "login", "forgot-password", "reset-password", "verify-email", "resend-verification"]) {
         const result = await api.auth(action, {});
         assert.equal(result.status, 429);
         assert.ok(result.data.error);

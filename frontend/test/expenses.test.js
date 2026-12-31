@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { monthlyCsv } from '../src/utils/csv.js';
 import { credentialError } from '../src/utils/credentials.js';
 import {
-  defaultFilters, expenseError, formatDate, money, paise, todayInIndia, totalPaise, visibleExpenses,
+  categoryError, defaultFilters, expenseError, formatDate, money, paise, todayInIndia, totalPaise, visibleExpenses,
 } from '../src/utils/expenses.js';
 
 const lunch = { id: 1, description: 'Lunch', amount: '10.20', date: '2024-02-29', category: 'Food' };
@@ -61,4 +62,16 @@ test('combined filters and all four sort orders leave input and totals intact', 
   assert.deepEqual(ids({ sort: 'high' }), [3, 1, 2]);
   assert.deepEqual(ids({ sort: 'low' }), [2, 1, 3]);
   assert.deepEqual(rows.map(row => row.id), [1, 2, 3]);
+});
+
+test('custom names validate by Unicode character, work in search and filters and remain intact in CSV', () => {
+  for (const name of [' ', 'a'.repeat(51), 'a\nb', 'a\0b', '\ud800']) assert.ok(categoryError(name));
+  assert.equal(categoryError('😀'.repeat(50)), '');
+  const custom = { ...lunch, category: 'Health, "Care"' };
+  assert.equal(expenseError(custom, ['Food', custom.category]), '');
+  assert.ok(expenseError(custom, ['Food']));
+  const filters = { ...defaultFilters, search: ' HEalth ', category: custom.category };
+  assert.deepEqual(visibleExpenses([lunch, custom], filters), [custom]);
+  assert.deepEqual(visibleExpenses([custom], { ...filters, category: 'Travel' }), []);
+  assert.ok(monthlyCsv([custom], '2024-02').includes('"Health, ""Care"""'));
 });

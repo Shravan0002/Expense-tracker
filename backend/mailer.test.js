@@ -95,3 +95,17 @@ test("an explicit custom production origin overrides the Render default", async 
     });
     await send("recipient@example.test", randomBytes(32).toString("hex"));
 });
+
+test("both verification templates use only the trusted origin and a fragment, never URL parameters", async () => {
+    for (const purpose of ["new", "existing"]) {
+        const token = randomBytes(32).toString("hex");
+        const send = createMailer(production, mail => {
+            assert.match(mail.subject, /Verify.*Expense Tracker/);
+            assert.ok(mail.text.includes("30 minutes") && mail.text.includes("ignore"));
+            const link = new URL(mail.text.split("\n\n")[1]);
+            assert.ok(link.origin === production.RENDER_EXTERNAL_URL && !link.search && link.pathname === "/verify-email");
+            assert.ok(link.hash === "#token=" + token + (purpose === "existing" ? "&existing=1" : ""));
+        });
+        await send("recipient@example.test", token, purpose);
+    }
+});

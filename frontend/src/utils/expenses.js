@@ -46,13 +46,19 @@ export function amountError(amount) {
     ? '' : 'Enter ₹0.01 to ₹9,99,99,999.99 with at most two decimal places.';
 }
 
-export function expenseError({ description, category, amount, date }) {
+export function categoryError(value) {
+  const name = value.trim();
+  return !name || !name.isWellFormed() || [...name].length > 50 || /\p{Cc}/u.test(name)
+    ? 'Enter a category name of 1–50 characters without control characters.' : '';
+}
+
+export function expenseError({ description, category, amount, date }, available = categories) {
   if (!description.trim() || description.trim().length > 80 || description.includes('\0')) {
     return 'Enter a description of 1 to 80 characters.';
   }
   const problem = amountError(amount);
   if (problem) return problem;
-  if (!categories.includes(category)) return 'Choose a valid category.';
+  if (!available.includes(category)) return 'Choose a valid category.';
   if (!isCalendarDate(date) || date > todayInIndia()) {
     return 'Choose a valid date no later than today in India.';
   }
@@ -69,6 +75,7 @@ const comparisons = {
 export function visibleExpenses(expenses, { search, category, sort }) {
   const query = search.trim().toLowerCase();
   return expenses.filter(item =>
-    (!category || item.category === category) && item.description.toLowerCase().includes(query)
+    (!category || item.category === category) &&
+    (item.description.toLowerCase().includes(query) || item.category.toLowerCase().includes(query))
   ).sort((a, b) => comparisons[sort](a, b) || b.id - a.id);
 }

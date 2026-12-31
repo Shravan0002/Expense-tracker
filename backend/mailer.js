@@ -65,13 +65,27 @@ module.exports = function createMailer(env, transport) {
     const from = normalizeEmail(production ? env.BREVO_SENDER_EMAIL : env.SMTP_FROM);
     if (!from) throw new Error("Invalid mail sender.");
     const send = transport ?? (production ? brevoTransport(env) : smtpTransport(env));
-    return (to, token) => send({
-        from, to,
-        subject: "Reset your Expense Tracker password",
-        text: [
-            "Use this link within 15 minutes to reset your Expense Tracker password:",
-            origin.origin + "/reset-password#token=" + token,
-            "Only the latest link works. If you did not request this, ignore this email."
-        ].join("\n\n")
-    });
+    return (to, token, purpose = "reset") => {
+        if (purpose === "reset") return send({
+            from, to,
+            subject: "Reset your Expense Tracker password",
+            text: [
+                "Use this link within 15 minutes to reset your Expense Tracker password:",
+                origin.origin + "/reset-password#token=" + token,
+                "Only the latest link works. If you did not request this, ignore this email."
+            ].join("\n\n")
+        });
+        const existing = purpose === "existing";
+        return send({
+            from, to,
+            subject: "Verify your email for Expense Tracker",
+            text: [
+                existing ? "To keep using your Expense Tracker account, confirm your current password and choose a new one."
+                    : "Welcome to Expense Tracker. Verify your email and choose your own password to finish registration.",
+                origin.origin + "/verify-email#token=" + token + (existing ? "&existing=1" : ""),
+                "This link expires in 30 minutes. Only the latest link works.",
+                "If you did not request registration or verification, ignore this email. Never share this link."
+            ].join("\n\n")
+        });
+    };
 };

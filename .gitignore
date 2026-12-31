@@ -2,3 +2,9 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+/AGENTS.md
+/PROJECT_PROGRESS.md
+/backups/
+/day*-screenshots/
+/backend/preview-isolated.js

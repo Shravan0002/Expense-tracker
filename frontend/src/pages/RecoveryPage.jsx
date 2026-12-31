@@ -36,7 +36,7 @@ export default function RecoveryPage({ reset, token }) {
       message ? <p className="notice" role="status">{message}</p> :
         <>
           <p>{reset ? 'Choose a new password for your account.' :
-            'Enter your account email to request a password reset link.'}</p>
+            'Password reset is available only after email verification. Enter your verified account email.'}</p>
           <form noValidate onSubmit={submit}>
             {reset ? <>
               <label>New password
@@ -56,6 +56,7 @@ export default function RecoveryPage({ reset, token }) {
           </form>
         </>}
     <p className="switch recovery-links">
+      {!reset && <a className="link" href="/resend-verification">Verify your email first</a>}
       {reset && !message && <a className="link" href="/forgot-password">Request a new link</a>}
       <a className="link" href="/">Back to sign in</a>
     </p>

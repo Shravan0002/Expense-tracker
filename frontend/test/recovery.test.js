@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { requestPasswordReset, resetPassword } from '../src/services/api.js';
-import { takeResetToken } from '../src/utils/recovery.js';
+import { takeResetToken, takeVerification } from '../src/utils/recovery.js';
 import { emailError, passwordError } from '../src/utils/credentials.js';
 
 test('recovery reads only a complete fragment and removes it from history, even on bad links', () => {
@@ -44,4 +44,19 @@ test('recovery POSTs only required JSON fields, without Bearer or URL credential
   await requestPasswordReset(email);
   await resetPassword('fixture', ' test password ');
   assert.equal(expected.length, 0);
+});
+
+test('verification fragments are stripped even when malformed; only an explicit legacy flag enables the current password field', () => {
+  const token = 'cd'.repeat(32);
+  for (const suffix of ['', '&existing=1', '&token=another', '&existing=0']) {
+    let cleaned = false;
+    const result = takeVerification({ hash: '#token=' + token + suffix }, {
+      replaceState(state, title, path) {
+        cleaned = path === '/verify-email' && state === null && !title;
+      },
+    });
+    assert.ok(cleaned);
+    assert.ok(result.token === (['', '&existing=1'].includes(suffix) ? token : undefined));
+    assert.equal(result.existing, suffix === '&existing=1');
+  }
 });

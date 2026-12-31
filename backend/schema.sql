@@ -69,3 +69,41 @@ CREATE TABLE IF NOT EXISTS budgets (
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, month)
 );
+
+-- v1.1 migration. Run this section alone on an existing v1 schema.
+-- NULL is deliberate: a pre-existing address is not proof of mailbox ownership.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at timestamptz;
+
+-- No password here. A link is bound either to a new address or to one legacy ID.
+CREATE TABLE IF NOT EXISTS email_verifications (
+    email varchar(254) PRIMARY KEY CHECK (email <> '' AND email = lower(btrim(email))),
+    user_id integer REFERENCES users(id),
+    token_hash text NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verifications_expiry_idx ON email_verifications (expires_at);
+
+-- Keep the read-only shared name key and its original expense FK intact.
+CREATE TABLE IF NOT EXISTS custom_categories (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES users(id),
+    name varchar(50) NOT NULL CHECK (name <> '' AND name = btrim(name) AND name !~ '[[:cntrl:]]'),
+    CONSTRAINT custom_not_default CHECK (lower(name) NOT IN ('food','travel','shopping','bills','other')),
+    UNIQUE (user_id, name)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS custom_categories_owner_lower_idx ON custom_categories (user_id, lower(name));
+
+-- A custom label refines Other. Cascading its name keeps all months consistent.
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS custom_category varchar(50);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'expenses'::regclass
+                   AND conname = 'expenses_custom_category_fk') THEN
+        ALTER TABLE expenses ADD CONSTRAINT expenses_custom_owner
+            CHECK (custom_category IS NULL OR (user_id IS NOT NULL AND category = 'Other')),
+            ADD CONSTRAINT expenses_custom_category_fk FOREIGN KEY (user_id, custom_category)
+            REFERENCES custom_categories(user_id, name) ON UPDATE CASCADE ON DELETE RESTRICT;
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS expenses_custom_owner_idx ON expenses (user_id, custom_category)
+    WHERE custom_category IS NOT NULL;

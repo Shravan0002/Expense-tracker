@@ -254,3 +254,15 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 8px; }
   .summary strong { font-size: 1.1rem; }
   .toolbar h1 { font-size: 1.25rem; }
 }
+
+.verification-link { margin-top: 12px; }
+.category-heading, .category-dialog form > div { display: flex; align-items: center; gap: 12px; }
+.category-heading { justify-content: space-between; margin-bottom: 7px; font-size: .88rem; }
+.category-dialog form > div { justify-content: end; flex-wrap: wrap; }
+.category-dialog ul { margin-top: 16px; }
+.category-dialog li { display: flex; gap: 12px; }
+.category-dialog li span { margin-right: auto; min-width: 0; }
+.category-dialog li button { font-size: .9rem; }
+.category-dialog .error { margin: 0; }
+.distribution ul, .details, .tag { min-width: 0; }
+.tag { overflow-wrap: anywhere; }

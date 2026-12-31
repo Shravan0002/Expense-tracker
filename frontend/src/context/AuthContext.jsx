@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { authenticate, createExpenseApi } from '../services/api.js';
+import { login, createExpenseApi } from '../services/api.js';
 
 const AuthContext = createContext(null);
 
@@ -11,8 +11,8 @@ export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
   const [expired, setExpired] = useState(false);
 
-  async function signIn(register, email, password) {
-    const { user, token } = await authenticate(register, email, password);
+  async function signIn(email, password) {
+    const { user, token } = await login(email, password);
     // Read exp only for the idle UI timer. Express verifies every protected request.
     const payload = token.split('.')[1].replaceAll('-', '+').replaceAll('_', '/');
     const expiresAt = JSON.parse(atob(payload)).exp * 1000;

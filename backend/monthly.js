@@ -6,7 +6,7 @@ const { validMonth, validAmount } = require("./validation");
 // and timestamp *without* time zone for the series, independent of server TZ.
 const reportSql = `
     WITH selected AS (
-        SELECT id, description, amount, category, to_char(date, 'YYYY-MM-DD') AS date
+        SELECT id, description, amount, coalesce(custom_category, category) AS category, to_char(date, 'YYYY-MM-DD') AS date
         FROM expenses
         WHERE user_id = $1 AND date >= $2::date AND date < $2::date + interval '1 month'
     ), breakdown AS (

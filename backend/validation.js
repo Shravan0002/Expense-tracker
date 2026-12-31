@@ -39,14 +39,18 @@ function validateEmail(req, res, next) {
     next();
 }
 
+function validPassword(password) {
+    return typeof password === "string" && password.isWellFormed() &&
+        Buffer.byteLength(password, "utf8") <= 72 && [...password].length >= 8;
+}
+
 function validatePassword(req, res, next) {
     if (!req.is("application/json")) {
         return res.status(415).json({ error: "Send credentials as application/json." });
     }
     const password = req.body?.password;
     // Count Unicode code points for the minimum, but bytes for bcrypt's truncation limit.
-    if (typeof password !== "string" || !password.isWellFormed() ||
-        Buffer.byteLength(password, "utf8") > 72 || [...password].length < 8) {
+    if (!validPassword(password)) {
         return res.status(400).json({ error: "Password must be at least 8 characters and at most 72 UTF-8 bytes." });
     }
     req.credentials = { email: req.email, password };
@@ -59,6 +63,12 @@ function validMonth(value) {
 
 function validAmount(value) {
     return /^\d{1,8}(\.\d{1,2})?$/.test(value) && /[1-9]/.test(value);
+}
+
+function categoryName(value) {
+    if (typeof value !== "string" || !value.isWellFormed()) return null;
+    const name = value.trim();
+    return name && [...name].length <= 50 && !/\p{Cc}/u.test(name) ? name : null;
 }
 
 function validateExpense(req, res, next) {
@@ -77,8 +87,7 @@ function validateExpense(req, res, next) {
         return res.status(400).json({ error: "Amount must be 0.01 to 99999999.99 with at most two decimals." });
     }
 
-    if (typeof category !== "string" || !category.trim() ||
-        category.trim().length > 50 || category.includes("\0")) {
+    if (!categoryName(category)) {
         return res.status(400).json({ error: "Choose a valid category." });
     }
 
@@ -94,4 +103,5 @@ function validateExpense(req, res, next) {
     next();
 }
 
-module.exports = { isValidId, validateId, validateExpense, normalizeEmail, validateEmail, validatePassword, validMonth, validAmount };
+module.exports = { isValidId, validateId, validateExpense, normalizeEmail, validateEmail, validatePassword,
+    validPassword, categoryName, validMonth, validAmount };

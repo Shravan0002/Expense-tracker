@@ -30,15 +30,29 @@ async function request(path, { method = 'GET', body, token, signal, onUnauthoriz
     throw new Error('Session expired.');
   }
   if (response.status === 429) throw new Error(retryMessage(response.headers.get('Retry-After')));
-  if (!response.ok) throw new Error(data?.error || 'The server is unavailable. Please try again.');
+  if (!response.ok) {
+    const error = new Error(data?.error || 'The server is unavailable. Please try again.');
+    error.status = response.status;
+    throw error;
+  }
   if (data === null) throw new Error('Unexpected server response. Please try again.');
   return data;
 }
 
-export function authenticate(register, email, password) {
-  return request(register ? '/auth/register' : '/auth/login', {
-    method: 'POST', body: { email, password },
-  });
+export function requestRegistration(email) {
+  return request('/auth/register', { method: 'POST', body: { email } });
+}
+
+export function login(email, password) {
+  return request('/auth/login', { method: 'POST', body: { email, password } });
+}
+
+export function resendVerification(email) {
+  return request('/auth/resend-verification', { method: 'POST', body: { email } });
+}
+
+export function verifyEmail(token, password, currentPassword) {
+  return request('/auth/verify-email', { method: 'POST', body: { token, password, currentPassword } });
 }
 
 export function requestPasswordReset(email) {
@@ -56,6 +70,9 @@ export function createExpenseApi(token, onUnauthorized) {
     return request(path, { method, body, token, onUnauthorized, signal: lifetime });
   }
   return {
+    categories: signal => send('/categories', 'GET', undefined, signal),
+    saveCategory: (id, name) => send(id ? '/categories/' + id : '/categories', id ? 'PUT' : 'POST', { name }),
+    removeCategory: id => send('/categories/' + id, 'DELETE'),
     list: () => send('/expenses'),
     report: (month, signal) => send('/reports/' + encodeURIComponent(month), 'GET', undefined, signal),
     setBudget: (month, amount) => send('/budgets/' + encodeURIComponent(month), 'PUT', { amount }),

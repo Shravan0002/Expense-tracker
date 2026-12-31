@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { authenticate, createExpenseApi } from '../src/services/api.js';
+import { login, requestRegistration, createExpenseApi, verifyEmail, resendVerification } from '../src/services/api.js';
 
 test('all five expense requests are relative, authenticated and never submit an owner', async t => {
   const api = createExpenseApi('fixture', assert.fail);
@@ -26,15 +26,26 @@ test('all five expense requests are relative, authenticated and never submit an 
   ]);
 });
 
-test('login 401 and signup 409 show the API error without a Bearer header', async t => {
+test('registration posts only the email and returns a pending message, not a session', async t => {
+  const email = 'user@example.test';
   t.mock.method(globalThis, 'fetch', async (path, options) => {
-    assert.ok(!options.headers.Authorization);
-    return path === '/api/auth/login'
-      ? Response.json({ error: 'Invalid email or password.' }, { status: 401 })
-      : Response.json({ error: 'Email already registered.' }, { status: 409 });
+    assert.equal(path, '/api/auth/register');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(options.body), { email });
+    return Response.json({ message: 'Check your inbox.' }, { status: 202 });
   });
-  await assert.rejects(authenticate(false, '', ''), /Invalid email or password/);
-  await assert.rejects(authenticate(true, '', ''), /already registered/);
+  assert.deepEqual(await requestRegistration(email), { message: 'Check your inbox.' });
+});
+
+test('login 401 shows the API error without a Bearer header', async t => {
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.equal(path, '/api/auth/login');
+    assert.equal(options.headers.Authorization, undefined);
+    return Response.json({ error: 'Invalid email or password.' }, { status: 401 });
+  });
+  await assert.rejects(login('user@example.test', 'wrong fixture'), /Invalid email or password/);
 });
 
 test('only a protected 401 expires the active session', async t => {
@@ -75,4 +86,42 @@ test('network failures, non-JSON proxy errors, validation and retry delays are a
   for (const message of [/unavailable/, /Unknown category/, /42 seconds/, /in \d+ seconds/, /connection/]) {
     await assert.rejects(api.list(), message);
   }
+});
+
+test('verification and resend use public POST bodies, and legacy login exposes a 403 for the pending screen', async t => {
+  const expected = [
+    ['/api/auth/resend-verification', ['email']],
+    ['/api/auth/verify-email', ['token', 'password']],
+    ['/api/auth/verify-email', ['token', 'password', 'currentPassword']],
+    ['/api/auth/login', ['email', 'password']],
+  ];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers.Authorization, undefined);
+    assert.deepEqual([path, Object.keys(JSON.parse(options.body))], expected.shift());
+    return path.endsWith('/login') ? Response.json({ error: 'Verify first' }, { status: 403 }) : Response.json({ message: 'OK' });
+  });
+  await resendVerification('user@example.test');
+  await verifyEmail('fixture', 'new fixture');
+  await verifyEmail('fixture', 'new fixture', 'old fixture');
+  await assert.rejects(login('user@example.test', 'old fixture'), { status: 403 });
+  assert.equal(expected.length, 0);
+});
+
+test('category actions are authenticated and send names, not ownership or expense fields', async t => {
+  const api = createExpenseApi('fixture', assert.fail);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.ok(options.headers.Authorization === 'Bearer fixture');
+    calls.push([options.method, path, options.body && JSON.parse(options.body)]);
+    return Response.json({});
+  });
+  await api.categories();
+  await api.saveCategory(null, 'Health');
+  await api.saveCategory(12, 'Wellness');
+  await api.removeCategory(12);
+  assert.deepEqual(calls, [
+    ['GET', '/api/categories', undefined], ['POST', '/api/categories', { name: 'Health' }],
+    ['PUT', '/api/categories/12', { name: 'Wellness' }], ['DELETE', '/api/categories/12', undefined],
+  ]);
 });

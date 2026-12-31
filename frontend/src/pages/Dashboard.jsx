@@ -38,6 +38,7 @@ export default function Dashboard() {
   const { session } = useAuth();
   const { api } = session;
   const [month, setMonth] = useState(() => todayInIndia().slice(0, 7));
+  const [categories, setCategories] = useState([]);
   const [report, setReport] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [loadError, setLoadError] = useState('');
@@ -52,8 +53,9 @@ export default function Dashboard() {
 
   useEffect(() => {
     const controller = new AbortController();
-    api.report(month, controller.signal).then(data => {
+    Promise.all([api.report(month, controller.signal), api.categories(controller.signal)]).then(([data, labels]) => {
       if (controller.signal.aborted) return;
+      setCategories(labels);
       setReport(data);
       setRefreshing(false);
     }).catch(err => {
@@ -126,6 +128,14 @@ export default function Dashboard() {
     });
   }
 
+  async function saveCategory(item, name) {
+    const result = name ? await api.saveCategory(item?.id, name) : await api.removeCategory(item.id);
+    setError('');
+    setNotice(!name ? 'Category deleted.' : item ? 'Category renamed.' : 'Category created.');
+    refresh();
+    return result;
+  }
+
   function saveBudget(amount) {
     run('budget', async () => {
       await api.setBudget(month, amount);
@@ -177,10 +187,10 @@ export default function Dashboard() {
             cancel={() => { setBudgetOpen(false); setError(''); }} save={saveBudget} />
           <Analytics report={report} />
           <div className="workspace">
-            <ExpenseForm editing={editing} month={month} save={save} pending={expensePending}
+            <ExpenseForm categories={categories} saveCategory={saveCategory} editing={editing} month={month} save={save} pending={expensePending}
               cancel={() => { setEditing(null); setError(''); }} error={!budgetOpen && !deleting && error}
               notice={refreshing ? 'Updating report…' : notice} />
-            <ExpenseList expenses={report.expenses} edit={edit} pending={expensePending}
+            <ExpenseList categories={categories} expenses={report.expenses} edit={edit} pending={expensePending}
               askDelete={item => { setError(''); setNotice(''); setDeleting(item); }} />
           </div>
           {deleting && <ConfirmDialog item={deleting} confirm={remove} busy={pending === 'delete'}

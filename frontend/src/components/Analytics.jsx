@@ -2,10 +2,17 @@ import { reportPaise, inr, monthLabel, share } from '../utils/report.js';
 
 const colors = { Food: '#da9029', Travel: '#3882b9', Shopping: '#8972c7', Bills: '#128668', Other: '#788b91' };
 
+function categoryColor(name) {
+  if (Object.hasOwn(colors, name)) return colors[name];
+  let hash = 0;
+  for (const letter of name) hash = (hash * 31 + letter.codePointAt(0)) >>> 0;
+  return 'hsl(' + (hash % 360) + ' 55% 42%)';
+}
+
 function Categories({ categories, spent }) {
   let start = 0;
   const slices = categories.map(({ category, amount }) => {
-    const color = colors[category] ?? colors.Other;
+    const color = categoryColor(category);
     const percent = share(reportPaise(amount), reportPaise(spent), true);
     const segment = `${color} ${start}% ${start + percent}%`;
     start += percent;
